@@ -12,9 +12,11 @@ Author: Candy
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
+import shutil
 import signal
 import socket
 import subprocess
@@ -40,20 +42,60 @@ def resolve_binary_path() -> Path:
   return BIN_DIR / "osm_mapd-linux-amd64"
 
 
+def file_sha256(path: Path) -> str:
+  """計算本機檔案的 SHA-256 雜湊值。"""
+  h = hashlib.sha256()
+  with path.open("rb") as f:
+    for chunk in iter(lambda: f.read(65536), b""):
+      h.update(chunk)
+  return h.hexdigest().lower()
+
+
+def fetch_remote_sha256(github_repo: str, filename: str, timeout_sec: float = 5.0) -> str:
+  """從 GitHub Releases (bin-latest) 取得 SHA256SUMS.txt 內對應執行檔的雜湊值。"""
+  sums_url = f"https://github.com/{github_repo}/releases/download/bin-latest/SHA256SUMS.txt"
+  req = urllib.request.Request(sums_url, headers={"User-Agent": "CandyPilot-osm_mapd/1.0"})
+  with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+    text = resp.read().decode("utf-8", errors="replace")
+  for line in text.splitlines():
+    parts = line.strip().split()
+    if len(parts) >= 2 and Path(parts[1].lstrip("*")).name == filename:
+      return parts[0].lower()
+  return ""
+
+
 def ensure_binary(github_repo: str) -> Path:
-  """若本地尚未放置執行檔，嘗試從 GitHub Releases (bin-latest) 下載對應架構之最新靜態二進位檔。"""
+  """檢查本機執行檔與 GitHub Releases (bin-latest) SHA256 是否一致，不同時自動下載更新；離線時沿用本機版本。"""
   bin_path = resolve_binary_path()
-  if bin_path.exists() and os.access(bin_path, os.X_OK):
-    return bin_path
+  has_local = bin_path.exists() and os.access(bin_path, os.X_OK)
+
+  remote_sha = ""
+  try:
+    remote_sha = fetch_remote_sha256(github_repo, bin_path.name)
+  except Exception:
+    # 離線或連線逾時時，若本機已有執行檔則直接沿用
+    if has_local:
+      return bin_path
+
+  if has_local:
+    if not remote_sha or file_sha256(bin_path) == remote_sha:
+      return bin_path
 
   BIN_DIR.mkdir(parents=True, exist_ok=True)
   url = f"https://github.com/{github_repo}/releases/download/bin-latest/{bin_path.name}"
   tmp_path = bin_path.with_suffix(".tmp")
   try:
-    urllib.request.urlretrieve(url, tmp_path)
+    req = urllib.request.Request(url, headers={"User-Agent": "CandyPilot-osm_mapd/1.0"})
+    with urllib.request.urlopen(req, timeout=30.0) as resp, tmp_path.open("wb") as out:
+      shutil.copyfileobj(resp, out)
+    if remote_sha and file_sha256(tmp_path) != remote_sha:
+      raise RuntimeError(f"下載檔案 SHA256 驗證失敗 ({bin_path.name})")
     os.chmod(tmp_path, 0o755)
     tmp_path.replace(bin_path)
   except Exception as exc:
+    tmp_path.unlink(missing_ok=True)
+    if has_local:
+      return bin_path
     raise RuntimeError(
       f"找不到 {bin_path} 且自動下載失敗 ({url}): {exc}。"
       f"請先執行 make build-arm64 或確認 GitHub Release 已發佈。"
