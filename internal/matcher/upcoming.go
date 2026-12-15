@@ -56,14 +56,14 @@ func (e *Engine) Evaluate(gps types.GPSLocationIns, incidents []types.TrafficInc
 	// 3. 計算當前曲率、前方最大曲率、等距曲率陣列與彎道建議車速
 	e.computeCurvatureAndTurnSpeed(samples, &out)
 
-	// 4. 檢查前方紅綠燈與停止牌（比對節點 ID 與鄰近座標）
+	// 4. 檢查前方紅綠燈與停止牌（比對節點 ID 與線段投影鄰近座標）
 	e.findUpcomingNodeFeatures(samples, tiles, &out)
 
-	// 5. 檢查前方測速照相（含行進方向過濾）
+	// 5. 檢查前方測速照相（線段投影 + 行進方向過濾）
 	cameras := e.loader.GetSurroundingCameras(gps.Latitude, gps.Longitude)
 	e.findUpcomingSpeedCamera(samples, cameras, &out)
 
-	// 6. 檢查前方即時路況事件與路段車速（免金鑰公開來源）
+	// 6. 檢查前方即時路況事件與路段車速（免金鑰公開來源，線段投影比對）
 	if len(incidents) > 0 {
 		e.findUpcomingTrafficIncident(samples, incidents, match.Way.Name, &out)
 	}
@@ -327,7 +327,14 @@ func (e *Engine) findUpcomingNodeFeatures(samples []pathSample, tiles []*tile.Ro
 		}
 	}
 
-	// 次要備援：對於未共用節點 ID 但位於路邊 15m 內的紅綠燈/停止牌做座標鄰近比對
+	if len(samples) < 2 {
+		return
+	}
+
+	// 次要備援：對於未共用節點 ID 但位於路邊 15m 內的紅綠燈/停止牌，使用線段投影計算精確距離
+	bestTLDist := math.MaxFloat64
+	bestStopDist := math.MaxFloat64
+
 	for _, t := range tiles {
 		for _, feat := range t.Features {
 			if feat.Kind == types.FeatureTrafficSignal && out.TrafficLightAheadValid {
@@ -336,47 +343,73 @@ func (e *Engine) findUpcomingNodeFeatures(samples []pathSample, tiles []*tile.Ro
 			if feat.Kind == types.FeatureStopSign && out.StopSignAheadValid {
 				continue
 			}
-			for _, s := range samples {
-				if s.distM < 3.0 || s.distM > 600.0 {
+			for j := 1; j < len(samples); j++ {
+				sA := samples[j-1]
+				sB := samples[j]
+				if sA.distM > 600.0 {
+					break
+				}
+				latDist, segT, segLen := geo.ProjectPointToSegmentM(feat.Lat, feat.Lon, sA.lat, sA.lon, sB.lat, sB.lon)
+				if latDist > 15.0 {
 					continue
 				}
-				if geo.HaversineDistanceM(s.lat, s.lon, feat.Lat, feat.Lon) <= 15.0 {
-					if feat.Kind == types.FeatureTrafficSignal {
-						out.TrafficLightAheadValid = true
-						out.TrafficLightAheadDistance = float32(s.distM)
-					} else if feat.Kind == types.FeatureStopSign {
-						out.StopSignAheadValid = true
-						out.StopSignAheadDistance = float32(s.distM)
-					}
-					break
+				alongDist := sA.distM + segT*segLen
+				if alongDist < 3.0 || alongDist > 600.0 {
+					continue
+				}
+				if feat.Kind == types.FeatureTrafficSignal && alongDist < bestTLDist {
+					bestTLDist = alongDist
+				} else if feat.Kind == types.FeatureStopSign && alongDist < bestStopDist {
+					bestStopDist = alongDist
 				}
 			}
 		}
 	}
+
+	if !out.TrafficLightAheadValid && bestTLDist < math.MaxFloat64 {
+		out.TrafficLightAheadValid = true
+		out.TrafficLightAheadDistance = float32(bestTLDist)
+	}
+	if !out.StopSignAheadValid && bestStopDist < math.MaxFloat64 {
+		out.StopSignAheadValid = true
+		out.StopSignAheadDistance = float32(bestStopDist)
+	}
 }
 
-// findUpcomingSpeedCamera 在展開路徑前方 1000m 內比對最近且方向相符的測速照相點。
+// findUpcomingSpeedCamera 在展開路徑前方 1000m 內以線段投影比對最近且方向相符的測速照相點。
+// 採用點對線段投影（ProjectPointToSegmentM），確保高速公路長直線路段（節點間距數百公尺）也能精準命中。
 func (e *Engine) findUpcomingSpeedCamera(samples []pathSample, cameras []types.SpeedCamera, out *types.LiveMapDataSP) {
+	if len(samples) < 2 {
+		return
+	}
 	bestDist := math.MaxFloat64
 	var bestCam *types.SpeedCamera
 
 	for i := range cameras {
 		cam := &cameras[i]
-		for _, s := range samples {
-			if s.distM < 5.0 || s.distM > 1000.0 || s.distM >= bestDist {
+		for j := 1; j < len(samples); j++ {
+			sA := samples[j-1]
+			sB := samples[j]
+			if sA.distM > 1000.0 || sA.distM >= bestDist {
+				break
+			}
+			// 將測速照相座標投影至路徑線段 sA -> sB，取得垂直橫向距離與線段內比例 t
+			latDist, segT, segLen := geo.ProjectPointToSegmentM(cam.Lat, cam.Lon, sA.lat, sA.lon, sB.lat, sB.lon)
+			// 距離道路中心線 28 公尺內（涵蓋多車道與路側桿位偏移）
+			if latDist > 28.0 {
 				continue
 			}
-			// 距離展開路徑 28 公尺內（涵蓋多車道與路側桿位偏移）
-			if geo.HaversineDistanceM(s.lat, s.lon, cam.Lat, cam.Lon) > 28.0 {
+			alongDist := sA.distM + segT*segLen
+			if alongDist < 5.0 || alongDist > 1000.0 || alongDist >= bestDist {
 				continue
 			}
-			// 若測速點具備明確拍攝方向（BearingDeg >= 0），需與車輛行進方向夾角 < 65 度
-			if cam.BearingDeg >= 0 && geo.AngleDiffDeg(s.bearing, float64(cam.BearingDeg)) > 65.0 {
+			// 若測速點具備明確拍攝方向（BearingDeg >= 0），需與該線段行進方向夾角 < 65 度
+			segBearing := geo.BearingDeg(sA.lat, sA.lon, sB.lat, sB.lon)
+			if cam.BearingDeg >= 0 && geo.AngleDiffDeg(segBearing, float64(cam.BearingDeg)) > 65.0 {
 				continue
 			}
-			bestDist = s.distM
+			bestDist = alongDist
 			bestCam = cam
-			break
 		}
 	}
 
@@ -388,13 +421,16 @@ func (e *Engine) findUpcomingSpeedCamera(samples []pathSample, cameras []types.S
 	}
 }
 
-// findUpcomingTrafficIncident 比對前方 1200m 內的公開即時路況事件與路段即時車速。
+// findUpcomingTrafficIncident 以線段投影比對前方 1200m 內的公開即時路況事件與路段即時車速。
 func (e *Engine) findUpcomingTrafficIncident(
 	samples []pathSample,
 	incidents []types.TrafficIncident,
 	roadName string,
 	out *types.LiveMapDataSP,
 ) {
+	if len(samples) < 2 {
+		return
+	}
 	bestDist := math.MaxFloat64
 	var bestInc *types.TrafficIncident
 
@@ -403,16 +439,23 @@ func (e *Engine) findUpcomingTrafficIncident(
 		if inc.Lat == 0 && inc.Lon == 0 {
 			continue
 		}
-		for _, s := range samples {
-			if s.distM >= bestDist {
-				continue
-			}
-			// 即時路況座標精度通常在 50~150m 範圍
-			if geo.HaversineDistanceM(s.lat, s.lon, inc.Lat, inc.Lon) <= 120.0 {
-				bestDist = s.distM
-				bestInc = inc
+		for j := 1; j < len(samples); j++ {
+			sA := samples[j-1]
+			sB := samples[j]
+			if sA.distM >= bestDist {
 				break
 			}
+			// 即時路況座標精度通常在 50~150m 範圍，採用線段垂直距離 <= 120m
+			latDist, segT, segLen := geo.ProjectPointToSegmentM(inc.Lat, inc.Lon, sA.lat, sA.lon, sB.lat, sB.lon)
+			if latDist > 120.0 {
+				continue
+			}
+			alongDist := sA.distM + segT*segLen
+			if alongDist < 0 || alongDist >= bestDist {
+				continue
+			}
+			bestDist = alongDist
+			bestInc = inc
 		}
 	}
 

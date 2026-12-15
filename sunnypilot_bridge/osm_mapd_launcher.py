@@ -94,13 +94,19 @@ def publish_live_map_data_sp(pm: Any, payload: dict[str, Any]) -> None:
   dat = messaging.new_message("liveMapDataSP")
   m = dat.liveMapDataSP
 
-  # --- 上游 sunnypilot 標準欄位 ---
+  # --- CandyPilot 既有欄位 (@0 ~ @5) ---
   assign_if_exists(m, "speedLimitValid", bool(payload.get("speed_limit_valid", False)))
   assign_if_exists(m, "speedLimit", float(payload.get("speed_limit", 0.0)))
   assign_if_exists(m, "speedLimitAheadValid", bool(payload.get("speed_limit_ahead_valid", False)))
   assign_if_exists(m, "speedLimitAhead", float(payload.get("speed_limit_ahead", 0.0)))
   assign_if_exists(m, "speedLimitAheadDistance", float(payload.get("speed_limit_ahead_distance", 0.0)))
 
+  # 同時相容 CandyPilot 的 roadName (@5) 與上游 sunnypilot 的 currentRoadName
+  road_name = str(payload.get("current_road_name", ""))
+  assign_if_exists(m, "roadName", road_name)
+  assign_if_exists(m, "currentRoadName", road_name)
+
+  # --- CandyPilot 擴充欄位 (@6 ~ @26：彎道、紅綠燈、停止牌、測速照相、即時路況、曲率) ---
   assign_if_exists(m, "turnSpeedLimitValid", bool(payload.get("turn_speed_limit_valid", False)))
   assign_if_exists(m, "turnSpeedLimit", float(payload.get("turn_speed_limit", 0.0)))
   assign_if_exists(m, "turnSpeedLimitEndDistance", float(payload.get("turn_speed_limit_end_distance", 0.0)))
@@ -113,10 +119,8 @@ def publish_live_map_data_sp(pm: Any, payload: dict[str, Any]) -> None:
   assign_if_exists(m, "lastGpsBearingDeg", float(payload.get("last_gps_bearing_deg", 0.0)))
   assign_if_exists(m, "lastGpsAccuracy", float(payload.get("last_gps_accuracy", 0.0)))
   assign_if_exists(m, "lastGpsBearingAccuracyDeg", float(payload.get("last_gps_bearing_accuracy_deg", 0.0)))
-  assign_if_exists(m, "currentRoadName", str(payload.get("current_road_name", "")))
   assign_if_exists(m, "ref", str(payload.get("ref", "")))
 
-  # --- CandyPilot 擴充欄位（紅綠燈、停止牌、測速照相、即時路況、曲率陣列） ---
   assign_if_exists(m, "trafficLightAheadValid", bool(payload.get("traffic_light_ahead_valid", False)))
   assign_if_exists(m, "trafficLightAheadDistance", float(payload.get("traffic_light_ahead_distance", 0.0)))
   assign_if_exists(m, "stopSignAheadValid", bool(payload.get("stop_sign_ahead_valid", False)))
