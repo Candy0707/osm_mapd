@@ -13,7 +13,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from build_osm_tiles import parse_maxspeed_mps, signed_menger_curvature
-from build_speed_cameras import deduplicate_cameras, parse_tw_direction_deg
+from build_speed_cameras import deduplicate_cameras
+from npa_parse import parse_direction
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -38,11 +39,15 @@ def main() -> None:
   gpx_pts = gpx_root.findall(".//{http://www.topografix.com/GPX/1/1}trkpt")
   assert len(csv_rows) == len(gpx_pts) and len(csv_rows) >= 8, "CSV 與 GPX 軌跡點數需一致且 >= 8 幀"
 
-  # 4. 驗證速限解析、中文方向解析與去重邏輯
+  # 4. 驗證速限解析、警政署中文方向解析與去重邏輯
   spd, est = parse_maxspeed_mps("110", "motorway")
   assert abs(spd - 110.0 / 3.6) < 0.01 and not est
-  assert parse_tw_direction_deg("北上") == 0.0
-  assert parse_tw_direction_deg("雙向") == -1.0
+  assert parse_direction("北上")["headings"] == [0.0]
+  assert parse_direction("北向南")["headings"] == [180.0]
+  assert parse_direction("南向北")["headings"] == [0.0]
+  assert parse_direction("東向西")["headings"] == [270.0]
+  assert parse_direction("西向東")["headings"] == [90.0]
+  assert parse_direction("雙向")["bidir"] is True
   dedup = deduplicate_cameras(
     [{"id": "npa_1", "lat": 22.735, "lon": 120.320}],
     [{"id": "osm_1", "lat": 22.73505, "lon": 120.32005}],
