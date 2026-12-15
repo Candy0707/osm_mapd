@@ -3,14 +3,13 @@
 
 掛載位置：openpilot/sunnypilot/osm_mapd/sunnypilot_bridge/osm_mapd_launcher.py
 職責：
-1. 檢查並啟動編譯好的 Go ARM64 靜態執行檔（若不存在則可自動由 GitHub Releases 下載）。
+1. 檢查並啟動編譯好的 Go ARM64 靜態執行檔（若不存在則自動由 GitHub Releases bin-latest 下載）。
 2. 透過 CandyPilot 原生 cereal SubMaster 訂閱 `gpsLocationIns`。
 3. 經由 /dev/shm/osm_mapd_cereal.sock 零磁碟 I/O 傳遞給 Go 引擎，
    再將回傳結果封裝成原生 Cap'n Proto `liveMapDataSP` 發佈至 msgq。
 
 Author: Candy
 """
-
 from __future__ import annotations
 
 import json
@@ -22,9 +21,10 @@ import subprocess
 import sys
 import time
 import urllib.request
-import openpilot.cereal.messaging as messaging
 from pathlib import Path
 from typing import Any
+
+import openpilot.cereal.messaging as messaging
 from openpilot.common.params import Params
 
 SOCKET_PATH = "/dev/shm/osm_mapd_cereal.sock"
@@ -41,7 +41,7 @@ def resolve_binary_path() -> Path:
 
 
 def ensure_binary(github_repo: str) -> Path:
-  """若本地尚未放置執行檔，嘗試從 GitHub Releases 下載對應架構之最新靜態二進位檔。"""
+  """若本地尚未放置執行檔，嘗試從 GitHub Releases (bin-latest) 下載對應架構之最新靜態二進位檔。"""
   bin_path = resolve_binary_path()
   if bin_path.exists() and os.access(bin_path, os.X_OK):
     return bin_path
@@ -82,9 +82,13 @@ def assign_if_exists(msg: Any, field: str, value: Any) -> None:
     setattr(msg, field, value)
 
 
-def publish_live_map_data_sp(pm: Any, payload: dict[str, Any]) -> None:
-  """將 Go 引擎回傳的 JSON 結果寫入原生 Cap'n Proto `liveMapDataSP` 並發佈。"""
+def publish_live_map_data_sp(pm: Any, payload: dict[str, Any], valid: bool) -> None:
+  """將 Go 引擎回傳的 JSON 結果寫入原生 Cap'n Proto `liveMapDataSP` 並發佈。
+
+  無論有無有效定位都應定時發佈，並透過 `dat.valid` 通知下游模組資料是否有效。
+  """
   dat = messaging.new_message("liveMapDataSP")
+  dat.valid = valid
   m = dat.liveMapDataSP
 
   # --- CandyPilot 既有欄位 (@0 ~ @5) ---
@@ -140,10 +144,6 @@ def publish_live_map_data_sp(pm: Any, payload: dict[str, Any]) -> None:
 
 
 def main() -> None:
-  if messaging is None or Params is None:
-    print("[osm_mapd_launcher] 需要在 CandyPilot / openpilot 環境下執行。", file=sys.stderr)
-    sys.exit(1)
-
   params = Params()
   github_repo = params.get("OsmMapdGithubRepo")
   gps_service = params.get("OsmMapdGpsService")
@@ -171,29 +171,41 @@ def main() -> None:
   sock = connect_socket(SOCKET_PATH)
   sock_file = sock.makefile("r", encoding="utf-8")
 
+  last_payload: dict[str, Any] = {}
+  is_valid = False
+
   try:
     while proc.poll() is None:
-      sm.update(100)  # 10 Hz
-      if not sm.updated[gps_service]:
-        continue
+      sm.update(100)  # 10 Hz 固定節奏
 
-      gps = sm[gps_service]
-      req = {
-        "unix_timestamp_millis": int(getattr(gps, "unixTimestampMillis", int(time.time() * 1000))),
-        "latitude": float(getattr(gps, "latitude", 0.0)),
-        "longitude": float(getattr(gps, "longitude", 0.0)),
-        "altitude": float(getattr(gps, "altitude", 0.0)),
-        "speed": float(getattr(gps, "speed", 0.0)),
-        "bearing_deg": float(getattr(gps, "bearingDeg", 0.0)),
-        "horizontal_accuracy": float(getattr(gps, "horizontalAccuracy", 5.0)),
-        "bearing_accuracy_deg": float(getattr(gps, "bearingAccuracyDeg", 5.0)),
-        "has_fix": bool(getattr(gps, "hasFix", True)),
-      }
-      sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
-      line = sock_file.readline()
-      if not line:
-        break
-      publish_live_map_data_sp(pm, json.loads(line))
+      if sm.updated[gps_service]:
+        gps = sm[gps_service]
+        if gps.hasFix:
+          req = {
+            "unix_timestamp_millis": int(gps.unixTimestampMillis),
+            "latitude": float(gps.latitude),
+            "longitude": float(gps.longitude),
+            "altitude": float(gps.altitude),
+            "speed": float(gps.speed),
+            "bearing_deg": float(gps.bearingDeg),
+            "horizontal_accuracy": float(gps.horizontalAccuracy),
+            "bearing_accuracy_deg": float(gps.bearingAccuracyDeg),
+            "has_fix": True,
+          }
+          sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+          line = sock_file.readline()
+          if not line:
+            break
+          last_payload = json.loads(line)
+          is_valid = True
+        else:
+          last_payload = {}
+          is_valid = False
+      elif not sm.alive[gps_service]:
+        last_payload = {}
+        is_valid = False
+
+      publish_live_map_data_sp(pm, last_payload, valid=is_valid)
   finally:
     sock.close()
     proc.terminate()
