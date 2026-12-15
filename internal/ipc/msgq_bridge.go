@@ -76,8 +76,9 @@ func (b *UnixSocketBus) ReadGPS() (types.GPSLocationIns, error) {
 		return gps, err
 	}
 	if !b.scanner.Scan() {
+		err := b.scanner.Err()
 		b.resetConn()
-		if err := b.scanner.Err(); err != nil {
+		if err != nil {
 			return gps, err
 		}
 		return gps, fmt.Errorf("bridge disconnected")

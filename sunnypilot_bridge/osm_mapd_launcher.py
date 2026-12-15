@@ -85,7 +85,8 @@ def assign_if_exists(msg: Any, field: str, value: Any) -> None:
 def publish_live_map_data_sp(pm: Any, payload: dict[str, Any], valid: bool) -> None:
   """將 Go 引擎回傳的 JSON 結果寫入原生 Cap'n Proto `liveMapDataSP` 並發佈。
 
-  無論有無有效定位都應定時發佈，並透過 `dat.valid` 通知下游模組資料是否有效。
+  同時相容巢狀子結構（turnSpeed / trafficLightAhead / stopSignAhead / speedCameraAhead /
+  trafficIncidentAhead / curvature）與舊版扁平欄位，並透過 `dat.valid` 控制資料有效性。
   """
   dat = messaging.new_message("liveMapDataSP")
   dat.valid = valid
@@ -209,9 +210,17 @@ def main() -> None:
 
       publish_live_map_data_sp(pm, last_payload, valid=is_valid)
   finally:
-    sock.close()
-    proc.terminate()
-    proc.wait(timeout=5)
+    try:
+      sock.close()
+    except OSError:
+      pass
+    if proc.poll() is None:
+      proc.terminate()
+      try:
+        proc.wait(timeout=5)
+      except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=2)
 
 
 if __name__ == "__main__":

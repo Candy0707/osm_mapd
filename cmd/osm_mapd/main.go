@@ -97,6 +97,10 @@ func main() {
 		log.Fatalf("[osm_mapd] 啟動 IPC 橋接失敗: %v", err)
 	}
 	defer bus.Close()
+	go func() {
+		<-ctx.Done()
+		_ = bus.Close()
+	}()
 	log.Printf("[osm_mapd] 等待 CandyPilot cereal 橋接連線 (%s)...", *socketPath)
 
 	regionDetected := regionID != "" && regionID != "auto"
