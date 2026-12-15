@@ -1,5 +1,5 @@
 // Package traffic 實作車機端免金鑰公開即時路況引擎。
-// 採用背景協程定時拉取（預設 120 秒）+ 記憶體唯讀快照 + TTL 自動過期，
+// 採用背景協程定時拉取（預設 120 秒；VDLive 內部節流為 300 秒）+ 記憶體唯讀快照 + TTL 自動過期，
 // 確保無網路時零阻塞、優雅降級，且絕不影響 10 Hz 離線地圖匹配效能。
 // Author: Candy
 package traffic
@@ -31,7 +31,7 @@ type Manager struct {
 	lastSync  time.Time
 }
 
-// NewManager 建立即時路況管理器（預設載入台灣免金鑰警廣 + 高公局 1968 TISV）。
+// NewManager 建立即時路況管理器（預設載入台灣免金鑰警廣雙來源 + 高公局 1968 LiveEvents / 1min / CMS / News / VD）。
 func NewManager(pollInterval time.Duration, providers ...Provider) *Manager {
 	if pollInterval < 30*time.Second {
 		pollInterval = 120 * time.Second
@@ -40,13 +40,17 @@ func NewManager(pollInterval time.Duration, providers ...Provider) *Manager {
 		providers = []Provider{
 			NewPBSTaiwanProvider(),
 			NewTISVFreewayTaiwanProvider(),
+			NewTISV1MinIncidentProvider(),
+			NewTISVFreewayCMSProvider(),
+			NewTISVNewsProvider(),
+			NewTISVFreewayVDProvider(),
 		}
 	}
 	return &Manager{
 		providers:    providers,
 		pollInterval: pollInterval,
 		client: &http.Client{
-			Timeout: 8 * time.Second,
+			Timeout: 25 * time.Second,
 		},
 	}
 }
@@ -99,7 +103,7 @@ func (m *Manager) pollOnce(ctx context.Context) {
 	successAny := false
 
 	for _, p := range m.providers {
-		pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		pCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		items, err := p.Fetch(pCtx, m.client)
 		cancel()
 		if err != nil {

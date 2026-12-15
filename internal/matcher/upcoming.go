@@ -432,16 +432,23 @@ func (e *Engine) findUpcomingTrafficIncident(
 	}
 	bestDist := math.MaxFloat64
 	var bestInc *types.TrafficIncident
+	bestVDDist := math.MaxFloat64
+	var bestVDSpeed float32
 
 	for i := range incidents {
 		inc := &incidents[i]
 		if inc.Lat == 0 && inc.Lon == 0 {
 			continue
 		}
+		isVD := inc.Source == "tw_freeway_vd"
+		limitDist := bestDist
+		if isVD {
+			limitDist = bestVDDist
+		}
 		for j := 1; j < len(samples); j++ {
 			sA := samples[j-1]
 			sB := samples[j]
-			if sA.distM >= bestDist {
+			if sA.distM >= limitDist {
 				break
 			}
 			// 即時路況座標精度通常在 50~150m 範圍，採用線段垂直距離 <= 120m
@@ -450,19 +457,31 @@ func (e *Engine) findUpcomingTrafficIncident(
 				continue
 			}
 			alongDist := sA.distM + segT*segLen
-			if alongDist < 0 || alongDist >= bestDist {
+			if alongDist < 0 || alongDist >= limitDist {
 				continue
 			}
-			bestDist = alongDist
-			bestInc = inc
+			if isVD {
+				if inc.LiveSpeedMPS > 0 {
+					bestVDDist = alongDist
+					bestVDSpeed = inc.LiveSpeedMPS
+					limitDist = alongDist
+				}
+			} else {
+				bestDist = alongDist
+				bestInc = inc
+				limitDist = alongDist
+			}
 		}
 	}
 
+	if bestVDSpeed > 0 {
+		out.TrafficLiveSpeedMPS = bestVDSpeed
+	}
 	if bestInc != nil {
 		out.TrafficIncidentAheadValid = true
 		out.TrafficIncidentAheadDistance = float32(bestDist)
 		out.TrafficIncidentAheadType = bestInc.Category
-		if bestInc.LiveSpeedMPS > 0 {
+		if out.TrafficLiveSpeedMPS == 0 && bestInc.LiveSpeedMPS > 0 {
 			out.TrafficLiveSpeedMPS = bestInc.LiveSpeedMPS
 		}
 	}
