@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+"""為 tw_roads.bin.gz 產生內政部 20m DTM 道路點地面高程（tw_roads_ground.bin.gz / TWGH 格式）。
+
+支援三種來源：
+1. --dtm-dir <dir>：直接讀取本機已下載好的 DTM zip / asc / xyz 檔案。
+2. --download：以標準瀏覽器標頭自 data.gov.tw (178729) 下載各縣市 DTM；若內政部封鎖海外機房 IP 回傳 403，
+   可自動或透過 --dtm-release-url（或環境變數 DTM_RELEASE_URL）改從自託管 GitHub Release（例如 dtm-base）拉取。
+3. --download-only：僅下載各縣市 DTM 至 --cache 目錄（方便在台灣本機一次抓齊打包上傳至 dtm-base Release）。
+"""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +18,9 @@ import os
 import re
 import struct
 import sys
+import tarfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -18,8 +29,19 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from build_tw_roads import HEADER, POINT, WAY  # noqa: E402
 
-DTM_INDEX_URL = ("https://opdadm.moi.gov.tw/api/v1/no-auth/resource/api/dataset/B6219841-E247-4743-958D-77FB61067092/"
-                 "resource/D788C60B-33CB-4A84-A438-EC6E8B7060F1/download")
+DTM_INDEX_URL = (
+  "https://opdadm.moi.gov.tw/api/v1/no-auth/resource/api/dataset/B6219841-E247-4743-958D-77FB61067092/"
+  "resource/D788C60B-33CB-4A84-A438-EC6E8B7060F1/download"
+)
+BROWSER_HEADERS = {
+  "User-Agent": (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+  ),
+  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+  "Referer": "https://data.gov.tw/",
+}
 NO_GROUND = -32768
 ZONE119 = ("澎湖", "金門", "連江", "馬祖")
 CELL = 20.0
@@ -158,9 +180,86 @@ def make_transformers():
   return out
 
 
-def download_all(cache: str) -> list[str]:
+def _download_file(url: str, dest: str, timeout: int = 600, retries: int = 2) -> None:
+  """以標準瀏覽器標頭下載檔案，含重試與清楚的錯誤網址記錄。"""
+  last_err: Exception | None = None
+  for attempt in range(1, retries + 1):
+    req = urllib.request.Request(url, headers=BROWSER_HEADERS)
+    try:
+      with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest + ".tmp", "wb") as f:
+        while chunk := resp.read(1 << 20):
+          f.write(chunk)
+      os.replace(dest + ".tmp", dest)
+      return
+    except urllib.error.HTTPError as e:
+      if os.path.exists(dest + ".tmp"):
+        os.remove(dest + ".tmp")
+      log(f"  [HTTP {e.code}] 下載失敗 (第 {attempt}/{retries} 次): {url}")
+      last_err = e
+      if e.code == 403:
+        break  # 403 通常為 WAF 或海外 IP 封鎖，無需重複等待
+    except Exception as e:
+      if os.path.exists(dest + ".tmp"):
+        os.remove(dest + ".tmp")
+      log(f"  [錯誤] 下載失敗 (第 {attempt}/{retries} 次): {url} -> {e}")
+      last_err = e
+    if attempt < retries:
+      time.sleep(2)
+  assert last_err is not None
+  raise last_err
+
+
+def download_from_release(release_url: str, cache: str) -> list[str]:
+  """從自託管 GitHub Release（例如 dtm-base 的 tw_dtm_20m.tar.gz 或 .zip）下載並解壓至 cache。"""
   os.makedirs(cache, exist_ok=True)
-  req = urllib.request.Request(DTM_INDEX_URL, headers={"User-Agent": "osm_mapd-dtm/1.0"})
+  existing = sorted(
+    os.path.join(cache, f) for f in os.listdir(cache)
+    if not f.endswith(".tmp") and os.path.isfile(os.path.join(cache, f))
+  )
+  if existing:
+    log(f"使用既有快取 {len(existing)} 個 DTM 檔（略過下載 {release_url}）")
+    return existing
+
+  log(f"從自託管 Release 下載 DTM 壓縮包：{release_url}")
+  is_tar = release_url.lower().endswith((".tar.gz", ".tgz", ".tar"))
+  archive_path = os.path.join(cache, "_dtm_release.tar.gz" if is_tar else "_dtm_release.zip")
+  _download_file(release_url, archive_path, timeout=600, retries=2)
+
+  if is_tar:
+    with tarfile.open(archive_path, "r:*") as tf:
+      for m in tf.getmembers():
+        if m.isfile():
+          base = os.path.basename(m.name)
+          if not base or base.startswith("."):
+            continue
+          src = tf.extractfile(m)
+          if src is not None:
+            with open(os.path.join(cache, base), "wb") as out_f:
+              out_f.write(src.read())
+  else:
+    with zipfile.ZipFile(archive_path) as zf:
+      for info in zf.infolist():
+        if not info.is_dir():
+          base = os.path.basename(info.filename)
+          if not base or base.startswith("."):
+            continue
+          with open(os.path.join(cache, base), "wb") as out_f:
+            out_f.write(zf.read(info))
+  os.remove(archive_path)
+
+  return sorted(
+    os.path.join(cache, f) for f in os.listdir(cache)
+    if not f.endswith(".tmp") and os.path.isfile(os.path.join(cache, f))
+  )
+
+
+def download_all(cache: str, release_url: str = "") -> list[str]:
+  os.makedirs(cache, exist_ok=True)
+  # 若有指定自託管 Release 鏡像（最穩、免除內政部封鎖海外機房 IP），優先使用
+  if release_url:
+    return download_from_release(release_url, cache)
+
+  req = urllib.request.Request(DTM_INDEX_URL, headers=BROWSER_HEADERS)
   text = urllib.request.urlopen(req, timeout=60).read().decode("utf-8-sig")
   rows = list(csv.DictReader(io.StringIO(text)))
   out = []
@@ -171,29 +270,39 @@ def download_all(cache: str) -> list[str]:
       continue
     path = os.path.join(cache, re.sub(r"[^\w.\-]", "_", name) + ".zip")
     if not os.path.exists(path):
-      log(f"下載 {name}")
-      req = urllib.request.Request(url, headers={"User-Agent": "osm_mapd-dtm/1.0"})
-      with urllib.request.urlopen(req, timeout=600) as resp, open(path + ".tmp", "wb") as f:
-        while chunk := resp.read(1 << 20):
-          f.write(chunk)
-      os.replace(path + ".tmp", path)
+      log(f"下載 {name} ({url})")
+      _download_file(url, path, timeout=600, retries=2)
     out.append(path)
   return out
 
 
 def main(argv=None) -> int:
   ap = argparse.ArgumentParser(description="tw_roads 道路點地面高程（DTM 20 m）")
-  ap.add_argument("--roads", required=True, help="tw_roads.bin.gz")
+  ap.add_argument("--roads", help="tw_roads.bin.gz（--download-only 時可省略）")
   ap.add_argument("--dtm-dir", help="DTM zip / 檔案資料夾")
-  ap.add_argument("--download", action="store_true", help="從 data.gov.tw 178729 下載")
+  ap.add_argument("--download", action="store_true", help="從 data.gov.tw 178729（或 --dtm-release-url）下載")
+  ap.add_argument("--download-only", action="store_true", help="僅下載 DTM 檔至 --cache 目錄後結束（台灣本機打包用）")
+  ap.add_argument(
+    "--dtm-release-url",
+    default=os.environ.get("DTM_RELEASE_URL", "").strip(),
+    help="選填：自託管 DTM 壓縮包 URL（.tar.gz / .zip，例如 GitHub Release dtm-base）",
+  )
   ap.add_argument("--cache", default="dtm_cache")
   ap.add_argument("--out", default=None, help="預設與 --roads 同目錄的 tw_roads_ground.bin.gz")
   a = ap.parse_args(argv)
 
+  if a.download_only:
+    paths = download_all(a.cache, release_url=a.dtm_release_url)
+    log(f"下載完成：共 {len(paths)} 個 DTM 檔案，位於 {a.cache}/")
+    return 0 if paths else 1
+
+  if not a.roads:
+    ap.error("需要 --roads（或使用 --download-only）")
+
   lat, lon, sha4 = read_points(a.roads)
   ground = np.full(len(lat), NO_GROUND, dtype=np.int16)
   if a.download:
-    paths = download_all(a.cache)
+    paths = download_all(a.cache, release_url=a.dtm_release_url)
   elif a.dtm_dir:
     paths = sorted(os.path.join(a.dtm_dir, f) for f in os.listdir(a.dtm_dir))
   else:
