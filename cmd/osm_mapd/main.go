@@ -30,6 +30,7 @@ var Version = "dev"
 
 // 幀頻調度常數（以 gpsLocationIns 10 Hz 為基準）：
 const (
+	idleTimeoutFrames      uint64 = 5      // IPC 讀取 500ms 逾時折算 5 幀（無 GPS／室內連 Wi-Fi 待機同樣推進排程）
 	preloadEveryFrames     uint64 = 10     // 每 10 幀（約 1 秒）檢查 TWRD 視窗重建或鄰近圖磚預載
 	statusEveryFrames      uint64 = 50     // 每 50 幀（約 5 秒）寫入 Params 狀態並熱讀目標側向加速度
 	trafficEveryFrames     uint64 = 200    // 每 200 幀（約 20 秒）輪詢 1 個免金鑰路況來源（6 來源完整一輪約 120 秒）
@@ -66,9 +67,21 @@ func main() {
 
 	params := ipc.NewParams(*paramsDir)
 	githubRepo := params.Get("OsmMapdGithubRepo", "Candy0707/osm_mapd")
-	regionID := params.Get("OsmMapdRegion", "auto")
+	regionParam := params.Get("OsmMapdRegion", "auto")
 	liveTrafficOn := params.GetBool("OsmMapdLiveTrafficEnabled", true)
 	targetLatAccel := params.GetFloat("OsmMapdTargetLatAccel", 2.0)
+
+	// 無 GPS（停車連 Wi-Fi）時也能立即同步：
+	// 若為 auto 模式，優先沿用上次 OsmMapdLastStatus 記錄的區域，否則預設 asia/taiwan；
+	// 之後首次收到有效 GPS 時若跨區會自動切換並立即同步。
+	autoRegionMode := regionParam == "" || regionParam == "auto"
+	regionID := regionParam
+	if autoRegionMode {
+		regionID = loadLastRegion(params)
+		if regionID == "" {
+			regionID = "asia/taiwan"
+		}
+	}
 
 	roadDir := filepath.Join(*dataDir, "roads")
 	camDir := filepath.Join(*dataDir, "cameras")
@@ -138,11 +151,41 @@ func main() {
 	defer bus.Close()
 	log.Printf("[osm_mapd] 等待 CandyPilot cereal 橋接連線 (%s)...", *socketPath)
 
-	regionDetected := regionID != "" && regionID != "auto"
+	gpsRegionChecked := !autoRegionMode
 	var frame uint64
 	nextUpdateFrame := firstUpdateDelayFrames
 
-	// 5. 單執行緒主迴圈：以 GPS 幀為統一時脈，先完成即時匹配並發佈，再依幀頻調度所有週期性任務
+	writeStatus := func(out types.LiveMapDataSP, incidentCount int) {
+		statusBytes, _ := json.Marshal(map[string]any{
+			"version":             Version,
+			"region":              regionID,
+			"source":              sourceKind,
+			"road_name":           out.RoadName,
+			"speed_limit_mps":     out.SpeedLimit,
+			"live_incidents":      incidentCount,
+			"height_above_ground": out.HeightAboveGnd,
+			"height_valid":        out.HeightValid,
+			"frame":               frame,
+			"updated_unix_sec":    time.Now().Unix(),
+		})
+		_ = params.Put("OsmMapdLastStatus", string(statusBytes))
+	}
+
+	// 統一更新排程：不論有無 GPS 定位皆可觸發（停車室內連 Wi-Fi 也能自動下載 TWRD + DTM + 測速包）
+	maybeSyncUpdate := func(out types.LiveMapDataSP, incidentCount int) {
+		if regionID == "" || frame < nextUpdateFrame {
+			return
+		}
+		_ = upd.SyncRegion(ctx, regionID)
+		writeStatus(out, incidentCount)
+		if hasRoadTiles(*dataDir) {
+			nextUpdateFrame = frame + regularUpdateFrames
+		} else {
+			nextUpdateFrame = frame + retryUpdateFrames
+		}
+	}
+
+	// 5. 單執行緒主迴圈：以幀為統一時脈，無 GPS 時亦透過 500ms 逾時推進更新排程
 	for {
 		if ctx.Err() != nil {
 			log.Printf("[osm_mapd] 收到終止訊號，安全關閉。")
@@ -156,26 +199,31 @@ func main() {
 				return
 			}
 			if errors.Is(err, ipc.ErrTimeout) {
+				frame += idleTimeoutFrames
+				maybeSyncUpdate(types.LiveMapDataSP{}, 0)
 				continue
 			}
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
 
-		// 若無有效定位，仍回傳空結構以維持 Socket 請求/回應配對，避免橋接端卡死
+		// 若無有效定位，仍回傳空結構以維持 Socket 請求/回應配對，同時推進更新排程
 		if !gps.HasFix {
 			_ = bus.PublishLiveMapDataSP(types.LiveMapDataSP{})
+			frame++
+			maybeSyncUpdate(types.LiveMapDataSP{}, 0)
 			continue
 		}
 
 		frame++
 
-		// 若為全球自動分區模式，於首次取得有效 gpsLocationIns 時自動決定區域
-		if !regionDetected {
-			if autoReg := detectRegion(regions, gps.Latitude, gps.Longitude); autoReg != "" {
-				log.Printf("[osm_mapd] 依 gpsLocationIns 自動偵測區域: %s", autoReg)
+		// 若為全球自動分區模式，於首次取得有效 gpsLocationIns 時核對所在區域；若跨區立即觸發同步
+		if !gpsRegionChecked {
+			gpsRegionChecked = true
+			if autoReg := detectRegion(regions, gps.Latitude, gps.Longitude); autoReg != "" && autoReg != regionID {
+				log.Printf("[osm_mapd] 依 gpsLocationIns 切換自動偵測區域: %s -> %s", regionID, autoReg)
 				regionID = autoReg
-				regionDetected = true
+				nextUpdateFrame = frame
 			}
 		}
 
@@ -200,19 +248,7 @@ func main() {
 		// B. 每 50 幀（約 5 秒）：熱讀 Params 側向加速度設定並寫入狀態供 CandyPilot UI 顯示
 		if frame%statusEveryFrames == 0 {
 			engine.SetTargetLatAccel(params.GetFloat("OsmMapdTargetLatAccel", targetLatAccel))
-			statusBytes, _ := json.Marshal(map[string]any{
-				"version":             Version,
-				"region":              regionID,
-				"source":              sourceKind,
-				"road_name":           out.RoadName,
-				"speed_limit_mps":     out.SpeedLimit,
-				"live_incidents":      len(activeIncidents),
-				"height_above_ground": out.HeightAboveGnd,
-				"height_valid":        out.HeightValid,
-				"frame":               frame,
-				"updated_unix_sec":    time.Now().Unix(),
-			})
-			_ = params.Put("OsmMapdLastStatus", string(statusBytes))
+			writeStatus(out, len(activeIncidents))
 		}
 
 		// C. 每 200 幀（約 20 秒）：輪詢 1 個免金鑰即時路況來源（6 來源完整輪詢週期約 120 秒）
@@ -221,15 +257,22 @@ func main() {
 		}
 
 		// D. 依幀距執行離線圖資／測速包同步（尚無圖資每 600 幀重試，有圖資後每 216000 幀檢查更新）
-		if regionDetected && frame >= nextUpdateFrame {
-			_ = upd.SyncRegion(ctx, regionID)
-			if hasRoadTiles(*dataDir) {
-				nextUpdateFrame = frame + regularUpdateFrames
-			} else {
-				nextUpdateFrame = frame + retryUpdateFrames
-			}
-		}
+		maybeSyncUpdate(out, len(activeIncidents))
 	}
+}
+
+func loadLastRegion(params *ipc.Params) string {
+	raw := params.Get("OsmMapdLastStatus", "")
+	if raw == "" {
+		return ""
+	}
+	var st struct {
+		Region string `json:"region"`
+	}
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		return ""
+	}
+	return st.Region
 }
 
 func hasRoadTiles(dataDir string) bool {
