@@ -22,22 +22,15 @@ import subprocess
 import sys
 import time
 import urllib.request
+import cereal as messaging
 from pathlib import Path
 from typing import Any
-
-# CandyPilot 環境匯入（若於開發機無 cereal 時允許優雅提示）
-try:
-  import cereal.messaging as messaging
-  from openpilot.common.params import Params
-except ImportError:
-  messaging = None  # type: ignore[assignment]
-  Params = None  # type: ignore[assignment]
+from openpilot.common.params import Params
 
 SOCKET_PATH = "/dev/shm/osm_mapd_cereal.sock"
-DATA_DIR = Path("/data/osm_mapd")
+DATA_DIR = Path("/data/media/0/osm_mapd")
 MODULE_ROOT = Path(__file__).resolve().parent.parent
 BIN_DIR = MODULE_ROOT / "bin"
-
 
 def resolve_binary_path() -> Path:
   """依目前 CPU 架構尋找對應的 Go 靜態執行檔。"""
