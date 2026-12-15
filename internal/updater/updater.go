@@ -58,7 +58,7 @@ func NewUpdater(githubRepo, dataRootDir string, onUpdated func()) *Updater {
 		GithubRepo:  githubRepo,
 		DataRootDir: dataRootDir,
 		OnUpdated:   onUpdated,
-		client:      &http.Client{Timeout: 60 * time.Second},
+		client:      &http.Client{Timeout: 10 * time.Minute},
 	}
 }
 

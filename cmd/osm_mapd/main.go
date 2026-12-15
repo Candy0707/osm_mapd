@@ -172,6 +172,11 @@ func main() {
 	}
 }
 
+func hasRoadTiles(dataDir string) bool {
+	matches, err := filepath.Glob(filepath.Join(dataDir, "roads", "*.json*"))
+	return err == nil && len(matches) > 0
+}
+
 func runUpdaterLoop(ctx context.Context, upd *updater.Updater, initialRegion string, regionCh <-chan string) {
 	region := initialRegion
 	if region == "" || region == "auto" {
@@ -185,17 +190,19 @@ func runUpdaterLoop(ctx context.Context, upd *updater.Updater, initialRegion str
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(30 * time.Second):
+	case <-time.After(5 * time.Second):
 	}
 	_ = upd.SyncRegion(ctx, region)
 
-	ticker := time.NewTicker(6 * time.Hour)
-	defer ticker.Stop()
 	for {
+		interval := 6 * time.Hour
+		if !hasRoadTiles(upd.DataRootDir) {
+			interval = 60 * time.Second
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-time.After(interval):
 			_ = upd.SyncRegion(ctx, region)
 		}
 	}
