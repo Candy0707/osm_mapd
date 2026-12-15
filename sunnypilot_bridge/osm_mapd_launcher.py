@@ -47,7 +47,7 @@ def ensure_binary(github_repo: str) -> Path:
     return bin_path
 
   BIN_DIR.mkdir(parents=True, exist_ok=True)
-  url = f"https://github.com/{github_repo}/releases/bin-latest/download/{bin_path.name}"
+  url = f"https://github.com/{github_repo}/releases/download/bin-latest/{bin_path.name}"
   tmp_path = bin_path.with_suffix(".tmp")
   try:
     urllib.request.urlretrieve(url, tmp_path)
