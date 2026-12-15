@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Candy0707/osm_mapd/internal/types"
@@ -40,7 +39,6 @@ type TISVFreewayVDProvider struct {
 	LiveEndpoint string
 	MinInterval  time.Duration
 
-	mu          sync.Mutex
 	vdMeta      map[string]vdStaticMeta
 	metaFetched time.Time
 	lastLiveAt  time.Time
@@ -83,13 +81,10 @@ type tisvVDLiveDoc struct {
 }
 
 func (p *TISVFreewayVDProvider) ensureMeta(ctx context.Context, client *http.Client) (map[string]vdStaticMeta, error) {
-	p.mu.Lock()
 	if len(p.vdMeta) > 0 && time.Since(p.metaFetched) < 24*time.Hour {
 		meta := p.vdMeta
-		p.mu.Unlock()
 		return meta, nil
 	}
-	p.mu.Unlock()
 
 	rc, err := openXMLReader(ctx, client, p.MetaEndpoint)
 	if err != nil {
@@ -116,22 +111,17 @@ func (p *TISVFreewayVDProvider) ensureMeta(ctx context.Context, client *http.Cli
 		}
 	}
 
-	p.mu.Lock()
 	p.vdMeta = metaMap
 	p.metaFetched = time.Now()
-	p.mu.Unlock()
 	return metaMap, nil
 }
 
 // Fetch 每 300 秒下載一次 VDLive.xml（期間回傳記憶體快取），納入全部 VD 偵測器即時車速。
 func (p *TISVFreewayVDProvider) Fetch(ctx context.Context, client *http.Client) ([]types.TrafficIncident, error) {
-	p.mu.Lock()
 	if len(p.cached) > 0 && time.Since(p.lastLiveAt) < p.MinInterval {
 		cached := p.cached
-		p.mu.Unlock()
 		return cached, nil
 	}
-	p.mu.Unlock()
 
 	metaMap, err := p.ensureMeta(ctx, client)
 	if err != nil {
@@ -197,10 +187,8 @@ func (p *TISVFreewayVDProvider) Fetch(ctx context.Context, client *http.Client) 
 		})
 	}
 
-	p.mu.Lock()
 	p.cached = out
 	p.lastLiveAt = now
-	p.mu.Unlock()
 	return out, nil
 }
 
@@ -217,7 +205,6 @@ type TISVFreewayCMSProvider struct {
 	MetaEndpoint string
 	LiveEndpoint string
 
-	mu          sync.Mutex
 	cmsMeta     map[string]cmsStaticMeta
 	metaFetched time.Time
 }
@@ -259,13 +246,10 @@ type tisvCMSLiveDoc struct {
 }
 
 func (p *TISVFreewayCMSProvider) ensureMeta(ctx context.Context, client *http.Client) (map[string]cmsStaticMeta, error) {
-	p.mu.Lock()
 	if len(p.cmsMeta) > 0 && time.Since(p.metaFetched) < 24*time.Hour {
 		meta := p.cmsMeta
-		p.mu.Unlock()
 		return meta, nil
 	}
-	p.mu.Unlock()
 
 	rc, err := openXMLReader(ctx, client, p.MetaEndpoint)
 	if err != nil {
@@ -293,10 +277,8 @@ func (p *TISVFreewayCMSProvider) ensureMeta(ctx context.Context, client *http.Cl
 		}
 	}
 
-	p.mu.Lock()
 	p.cmsMeta = metaMap
 	p.metaFetched = time.Now()
-	p.mu.Unlock()
 	return metaMap, nil
 }
 

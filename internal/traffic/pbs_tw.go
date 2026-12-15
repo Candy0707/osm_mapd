@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Candy0707/osm_mapd/internal/types"
@@ -30,7 +29,6 @@ type PBSTaiwanProvider struct {
 	DirectEndpoint  string
 	DatasetEndpoint string
 
-	mu          sync.Mutex
 	resolvedURL string
 }
 
@@ -75,9 +73,7 @@ func (p *PBSTaiwanProvider) resolveDatasetURL(ctx context.Context, client *http.
 		return p.DatasetEndpoint, nil
 	}
 
-	p.mu.Lock()
 	cached := p.resolvedURL
-	p.mu.Unlock()
 	if cached != "" {
 		return cached, nil
 	}
@@ -116,17 +112,13 @@ func (p *PBSTaiwanProvider) resolveDatasetURL(ctx context.Context, client *http.
 		return "", fmt.Errorf("data.gov.tw dataset 15221 找不到 JSON 下載網址")
 	}
 
-	p.mu.Lock()
 	p.resolvedURL = jsonURL
-	p.mu.Unlock()
 	return jsonURL, nil
 }
 
 // clearResolvedURL 清除快取的下載網址，使下次輪詢重新向 data.gov.tw 取得最新端點。
 func (p *PBSTaiwanProvider) clearResolvedURL() {
-	p.mu.Lock()
 	p.resolvedURL = ""
-	p.mu.Unlock()
 }
 
 // decodePBSRows 相容直接回傳 JSON 陣列 `[...]` 或包裝於 `result`/`records`/`data` 物件內的格式。

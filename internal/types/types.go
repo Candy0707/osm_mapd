@@ -5,24 +5,38 @@ package types
 import "time"
 
 // GPSLocationIns 對應 CandyPilot cereal 中的 `gpsLocationIns` 慣導融合定位訊息。
-// 單位與 openpilot 標準 GpsLocationData 一致（公尺、度、m/s、毫秒）。
+// 完整對應 GpsLocationIns (@0..@18)，提供高精度水平/垂直精度、15 秒海拔變化、坡度與斷訊時間等資訊。
 type GPSLocationIns struct {
-	Latitude            float64 `json:"latitude"`              // 緯度 (deg, WGS84)
-	Longitude           float64 `json:"longitude"`             // 經度 (deg, WGS84)
-	Altitude            float64 `json:"altitude"`              // 海拔高度 (m)
-	Speed               float32 `json:"speed"`                 // 車速 (m/s)
-	BearingDeg          float32 `json:"bearing_deg"`           // 航向角 (deg, 0=正北, 順時針 0..360)
-	HorizontalAccuracy  float32 `json:"horizontal_accuracy"`   // 水平定位精度 (m)
-	BearingAccuracyDeg  float32 `json:"bearing_accuracy_deg"`  // 航向精度 (deg)
-	HasFix              bool    `json:"has_fix"`               // 是否有有效定位解
+	HasFix             bool    `json:"has_fix"`              // @0 是否有有效定位解
+	GpsOK              bool    `json:"gps_ok"`               // @1 原始 GPS 是否健康
+	Fused              bool    `json:"fused"`                // @2 是否已進行慣導融合
+	Latitude           float64 `json:"latitude"`             // @3 緯度 (deg, WGS84)
+	Longitude          float64 `json:"longitude"`            // @4 經度 (deg, WGS84)
+	Altitude           float64 `json:"altitude"`             // @5 海拔高度 (m)
+	Speed              float32 `json:"speed"`                // @6 車速 (m/s)
+	BearingDeg         float32 `json:"bearing_deg"`          // @7 航向角 (deg, 0=正北, 順時針 0..360)
+	PitchDeg           float32 `json:"pitch_deg"`            // @8 車體俯仰角 (deg，正值=上坡)
+	HorizontalAccuracy float32 `json:"horizontal_accuracy"`  // @9 水平定位精度 (m)
+	VerticalAccuracy   float32 `json:"vertical_accuracy"`    // @10 垂直定位精度 (m)
+	BearingAccuracyDeg float32 `json:"bearing_accuracy_deg"` // @11 航向精度 (deg)
+	DeltaAlt15s        float32 `json:"delta_alt_15s"`        // @12 過去 15 秒相對海拔變化 (m)，判別高架匝道
+	RoadGradePct       float32 `json:"road_grade_pct"`       // @13 估計道路坡度 (%)
+	GpsDropoutSec      float32 `json:"gps_dropout_sec"`      // @14 距離上次有效 GPS 的斷訊秒數 (s)
+	GpsLatencySec      float32 `json:"gps_latency_sec"`      // @15 線上學習到的接收器延遲 (s)
+	WheelSpeedScale    float32 `json:"wheel_speed_scale"`    // @16 線上學習到的輪速比例因子 s_v
+	WheelSpeedOffset   float32 `json:"wheel_speed_offset"`   // @17 線上學習到的輪速常數偏移 b_v (m/s)
+	PositionError      float32 `json:"position_error"`       // @18 GPS 與慣導預測之間的 2D 誤差 (m，無資料=-1)
 }
 
-// Node 表示 OSM 道路幾何上的一個節點，含預計算曲率以降低車機即時運算負擔。
+// Node 表示 OSM 道路幾何上的一個節點，含預計算曲率與選配的內政部 DTM 地面高程（僅記憶體內使用）。
 type Node struct {
 	ID        int64   `json:"id"`        // OSM Node ID（用於判斷路段接續連通性）
 	Lat       float64 `json:"lat"`       // 緯度 (deg)
 	Lon       float64 `json:"lon"`       // 經度 (deg)
 	Curvature float32 `json:"curvature"` // 有號曲率 (1/m，正值=左彎、負值=右彎)
+	Pt        int32   `json:"-"`         // TWRD 內部點索引+1（0=非 TWRD）
+	Ground    float32 `json:"-"`         // 內政部 20m DTM 地面高程 (m)
+	GroundOK  bool    `json:"-"`         // 該節點是否具備有效 DTM 地面高程
 }
 
 // BBox 表示道路或區域的經緯度外接矩形，用於高速粗篩。
@@ -49,8 +63,25 @@ type Way struct {
 	MaxSpeedEstimated bool    `json:"maxspeed_estimated,omitempty"` // 是否為依道路等級推估之速限
 	Oneway            int8    `json:"oneway"`                       // 1=正向單行, -1=逆向單行, 0=雙向
 	Lanes             uint8   `json:"lanes,omitempty"`              // 車道數
+	Layer             int8    `json:"layer,omitempty"`              // OSM layer 高度層（高架>0、地下<0、平面=0）
+	Bridge            bool    `json:"bridge,omitempty"`             // 是否為橋梁／高架路段
+	Tunnel            bool    `json:"tunnel,omitempty"`             // 是否為隧道／地下道
 	BBox              BBox    `json:"bbox"`                         // 預計算外接框
 	Nodes             []Node  `json:"nodes"`                        // 依序排列之道路節點
+}
+
+// Level 回傳道路的相對高度層（優先使用 OSM Layer；若未標註則 Bridge=1、Tunnel=-1、平面=0）。
+func (w *Way) Level() int {
+	if w.Layer != 0 {
+		return int(w.Layer)
+	}
+	if w.Bridge {
+		return 1
+	}
+	if w.Tunnel {
+		return -1
+	}
+	return 0
 }
 
 // FeatureKind 定義道路節點特徵類型。
@@ -59,16 +90,17 @@ type FeatureKind string
 const (
 	FeatureTrafficSignal FeatureKind = "traffic_signals" // 紅綠燈
 	FeatureStopSign      FeatureKind = "stop"            // 停止牌
+	FeatureLevelCrossing FeatureKind = "level_crossing"  // 鐵路平交道
 )
 
-// NodeFeature 表示紅綠燈或停止牌等靜態交通管制設施。
+// NodeFeature 表示紅綠燈、停止牌或平交道等靜態交通管制設施。
 type NodeFeature struct {
-	NodeID     int64       `json:"node_id"`               // OSM Node ID
-	Kind       FeatureKind `json:"kind"`                  // 特徵類型（traffic_signals / stop）
-	Lat        float64     `json:"lat"`                   // 緯度
-	Lon        float64     `json:"lon"`                   // 經度
-	Direction  string      `json:"direction,omitempty"`   // forward / backward / both
-	WayIDs     []int64     `json:"way_ids,omitempty"`     // 關聯之 OSM Way ID
+	NodeID    int64       `json:"node_id"`             // OSM Node ID
+	Kind      FeatureKind `json:"kind"`                // 特徵類型（traffic_signals / stop / level_crossing）
+	Lat       float64     `json:"lat"`                 // 緯度
+	Lon       float64     `json:"lon"`                 // 經度
+	Direction string      `json:"direction,omitempty"` // forward / backward / both
+	WayIDs    []int64     `json:"way_ids,omitempty"`   // 關聯之 OSM Way ID
 }
 
 // CameraType 定義測速照相類型（對應 LiveMapDataSP.speedCameraAheadType）。
@@ -91,6 +123,7 @@ type SpeedCamera struct {
 	Type          CameraType `json:"type"`            // 測速類型
 	Source        string     `json:"source"`          // 資料來源（tw_npa / osm）
 	RoadHint      string     `json:"road_hint,omitempty"`
+	SectionLenM   float32    `json:"section_len_m,omitempty"` // 區間測速長度 (m)
 }
 
 // TrafficIncident 表示一筆免金鑰公開即時路況事件（警廣 / 高公局 1968 TISV）。
@@ -128,9 +161,9 @@ type LiveMapDataSP struct {
 	LastGPSAccuracy           float32 `json:"last_gps_accuracy"`
 	LastGPSBearingAccuracyDeg float32 `json:"last_gps_bearing_accuracy_deg"`
 
-	CurrentRoadName string `json:"current_road_name"`
-	Ref             string `json:"ref"`
-	DataType        uint8  `json:"data_type"` // 0=default, 1=offline, 2=online
+	RoadName string `json:"roadName"`
+	Ref      string `json:"ref"`
+	DataType uint8  `json:"data_type"` // 0=default, 1=offline, 2=online
 
 	// --- CandyPilot 擴充欄位 ---
 	TrafficLightAheadValid    bool    `json:"traffic_light_ahead_valid"`
@@ -153,4 +186,11 @@ type LiveMapDataSP struct {
 	MaxUpcomingCurvature       float32   `json:"max_upcoming_curvature"`       // 1/m
 	UpcomingCurvatures         []float32 `json:"upcoming_curvatures"`          // 1/m
 	UpcomingCurvatureDistances []float32 `json:"upcoming_curvature_distances"` // m
+
+	// --- 道路重疊與內政部 DTM 地面高程觀測欄位 ---
+	MapMatchAmbiguous bool    `json:"map_match_ambiguous,omitempty"` // 上下重疊且尚未區分出層級
+	StackedRoads      uint8   `json:"stacked_roads,omitempty"`       // 上下重疊候選道路數（不含自身）
+	AdjacentRoads     uint8   `json:"adjacent_roads,omitempty"`      // 同層相鄰平行道路數
+	HeightAboveGnd    float32 `json:"height_above_ground,omitempty"` // GPS 海拔 − 內政部 DTM 地面高程 (m，未做平面偏差校正)
+	HeightValid       bool    `json:"height_valid,omitempty"`        // 本幀是否具備有效 DTM 高度差
 }

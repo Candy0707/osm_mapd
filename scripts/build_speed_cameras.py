@@ -18,6 +18,7 @@ Author: Candy
 from __future__ import annotations
 
 import argparse
+import sys
 import csv
 import datetime
 import gzip
@@ -32,6 +33,8 @@ import urllib.request
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 TILE_STEP_DEG = 0.25
 EARTH_RADIUS_M = 6371008.8
@@ -52,41 +55,22 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
   )
   return 2 * EARTH_RADIUS_M * math.asin(min(1.0, math.sqrt(a)))
 
+from npa_parse import flag_anomalies, load_npa_csv
 
-def parse_tw_direction_deg(raw: str) -> float:
-  """將台灣警政署常見拍攝方向文字轉為標準方位角（0..360，雙向/未知回傳 -1）。"""
-  s = (raw or "").strip()
-  if not s or "雙向" in s or "南北向" in s or "東西向" in s:
-    return -1.0
-  # 優先辨識複合方位
-  mapping = [
-    ("東北", 45.0),
-    ("東南", 135.0),
-    ("西南", 225.0),
-    ("西北", 315.0),
-    ("北上", 0.0),
-    ("北向", 0.0),
-    ("往北", 0.0),
-    ("南下", 180.0),
-    ("南向", 180.0),
-    ("往南", 180.0),
-    ("東向", 90.0),
-    ("往東", 90.0),
-    ("西向", 270.0),
-    ("往西", 270.0),
-  ]
-  for kw, deg in mapping:
-    if kw in s:
-      return deg
-  return -1.0
+SERIOUS_FLAGS = ("座標超出", "里程與座標")
+
+def _serious(r: dict[str, Any]) -> bool:
+  if any(k in f for f in r["flags"] for k in SERIOUS_FLAGS):
+    return True
+  outl = [f for f in r["flags"] if "中位點" in f]
+  return len(outl) >= 2 or any("鄉鎮" in f for f in outl)
 
 
-def fetch_tw_npa_cameras() -> list[dict[str, Any]]:
-  """從政府資料開放平臺資料集 7320 自動取得最新全台警政署測速照相 CSV。"""
+def download_npa_csv(dest: Path) -> Path:
+  """從政府資料開放平臺資料集 7320 取得最新全台警政署測速照相 CSV。"""
   req = urllib.request.Request(NPA_DATASET_API, headers={"User-Agent": "CandyPilot-osm_mapd/1.0"})
   with urllib.request.urlopen(req, timeout=20) as resp:
     meta = json.loads(resp.read().decode("utf-8"))
-
   csv_url = ""
   for dist in meta.get("result", {}).get("distribution", []):
     fmt = (dist.get("resourceFormat") or "").upper()
@@ -96,45 +80,67 @@ def fetch_tw_npa_cameras() -> list[dict[str, Any]]:
       break
   if not csv_url:
     raise RuntimeError("data.gov.tw dataset 7320 找不到 CSV 下載網址")
-
   req_csv = urllib.request.Request(csv_url, headers={"User-Agent": "CandyPilot-osm_mapd/1.0"})
   with urllib.request.urlopen(req_csv, timeout=30) as resp:
-    raw_bytes = resp.read()
-  # 處理 UTF-8 BOM
-  text = raw_bytes.decode("utf-8-sig", errors="replace")
-
-  cameras: list[dict[str, Any]] = []
-  reader = csv.DictReader(io.StringIO(text))
-  for row in reader:
+    raw = resp.read()
+  for enc in ("utf-8-sig", "cp950"):
     try:
-      lat = float((row.get("Latitude") or "").strip())
-      lon = float((row.get("Longitude") or "").strip())
-    except ValueError:
+      text = raw.decode(enc)
+      break
+    except UnicodeDecodeError:
       continue
-    if not (21.5 <= lat <= 26.5 and 118.0 <= lon <= 123.0):
+  else:
+    raise RuntimeError("無法判斷 CSV 編碼")
+  dest.write_text(text.lstrip("\ufeff"), encoding="utf-8-sig")
+  return dest
+
+
+def fetch_tw_npa_cameras(csv_path: Path | None = None, report: Path | None = None) -> list[dict[str, Any]]:
+  """解析警政署測速 CSV（沒給路徑就自動下載）。分向速限拆成兩筆、雙向 bearing = -1。"""
+  if csv_path is None:
+    csv_path = download_npa_csv(Path("NPA_TD1.csv"))
+  rows = flag_anomalies(load_npa_csv(str(csv_path)))
+  cameras: list[dict[str, Any]] = []
+  dropped = []
+  for r in rows:
+    if _serious(r):
+      dropped.append(r)
       continue
-
-    limit_raw = (row.get("limit") or "").strip()
-    m = re.search(r"(\d+)", limit_raw)
-    limit_mps = round(float(m.group(1)) / 3.6, 3) if m else 0.0
-    addr = (row.get("Address") or "").strip()
-    cam_type = 1  # 固定測速
-    if "區間" in addr:
-      cam_type = 2
-    elif "闖紅燈" in addr or "科技執法" in addr:
-      cam_type = 3
-
-    uid = hashlib.sha1(f"npa:{lat:.5f}:{lon:.5f}:{addr}".encode("utf-8")).hexdigest()[:12]
-    cameras.append({
-      "id": f"npa_{uid}",
-      "lat": round(lat, 6),
-      "lon": round(lon, 6),
-      "speed_limit_mps": limit_mps,
-      "bearing_deg": parse_tw_direction_deg(row.get("direct") or ""),
-      "type": cam_type,
-      "source": "tw_npa",
-      "road_hint": addr,
-    })
+    cam_type = 2 if r["section"] else 1
+    uid = f"npa_{r['id']:08x}"
+    # 方向：單向 → 一筆；分向速限 → 每個方向一筆；雙向 / 只有地名 → bearing -1
+    if r["limit_by_heading"]:
+      dirs = list(r["limit_by_heading"].items())
+    elif r["headings"]:
+      dirs = [(r["headings"][0], r["limit"])]
+    else:
+      dirs = [(-1.0, r["limit"])]
+    sec_len = 0.0
+    if r["section"]:
+      kms = re.findall(r"(\d+(?:\.\d+)?)\s*[Kk公](?:\s*\+\s*(\d+))?", r["address"])
+      vals = [float(k) + (float(m) / 1000 if m else 0) for k, m in kms]
+      if len(vals) >= 2 and ("至" in r["address"] or "-" in r["address"]):
+        sec_len = abs(vals[1] - vals[0]) * 1000
+    for k, (brg, lim) in enumerate(dirs):
+      cameras.append({
+        "id": uid if len(dirs) == 1 else f"{uid}_{k}",
+        "lat": round(r["lat"], 6),
+        "lon": round(r["lon"], 6),
+        "speed_limit_mps": round(lim / 3.6, 3) if lim else 0.0,
+        "bearing_deg": float(brg),
+        "type": cam_type,
+        "source": "tw_npa",
+        "road_hint": r["address"],
+        "section_len_m": round(sec_len, 1),
+      })
+  if report is not None:
+    with report.open("w", encoding="utf-8-sig", newline="") as f:
+      w = csv.writer(f)
+      w.writerow(["行號", "縣市", "地址", "拍攝方向", "緯度", "經度", "原因"])
+      for r in dropped:
+        w.writerow([r["line"], r["city"], r["address"], r["direct"], r["lat"], r["lon"], "；".join(r["flags"])])
+  print(f"[build_speed_cameras] 警政署 {len(rows)} 筆 → 收錄 {len(rows) - len(dropped)} 個點位（{len(cameras)} 筆方向），"
+        f"座標錯誤不收 {len(dropped)} 筆")
   return cameras
 
 
@@ -231,6 +237,7 @@ def main() -> None:
   parser.add_argument("--regions-config", required=True, type=Path)
   parser.add_argument("--region", default="all", help="指定單一分區 ID 或 all")
   parser.add_argument("--out-dir", required=True, type=Path)
+  parser.add_argument("--npa-csv", type=Path, default=None, help="本機警政署 CSV（留空自動下載）")
   args = parser.parse_args()
 
   cfg = json.loads(args.regions_config.read_text(encoding="utf-8"))
@@ -248,7 +255,7 @@ def main() -> None:
 
     if "tw_npa_7320" in sources:
       try:
-        primary.extend(fetch_tw_npa_cameras())
+        primary.extend(fetch_tw_npa_cameras(args.npa_csv, args.out_dir / "npa_dropped.csv"))
       except Exception as exc:
         print(f"[WARN] 警政署資料抓取失敗（將退回 OSM）: {exc}")
 

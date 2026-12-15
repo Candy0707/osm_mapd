@@ -65,6 +65,28 @@ jobs:
             --region "${{ matrix.id }}" \
             --unit "${{ matrix.unit }}" \
             --out-dir dist_roads
+      - name: 快取 DTM（data.gov.tw 178729，檔案大，年度更新）
+        if: matrix.id == 'asia/taiwan'
+        uses: actions/cache@v4
+        with:
+          path: dtm_cache
+          key: tw-dtm-20m-2026
+      - name: 台灣：TWRD 單檔＋DTM 地面高程
+        if: matrix.id == 'asia/taiwan'
+        run: |
+          pip install --no-cache-dir numpy pyproj
+          python3 scripts/build_tw_roads.py --pbf build_pbf/region.osm.pbf --out dist_roads/tiles
+          python3 scripts/build_tw_ground.py --roads dist_roads/tiles/tw_roads.bin.gz --download --cache dtm_cache \
+            || echo "::warning::DTM 地面高程建置失敗，這次發佈不含 tw_roads_ground.bin.gz（高度判斷停用，其餘正常）"
+          python3 - << 'EOF'
+          import glob, os, tarfile
+          tars = glob.glob("dist_roads/roads_*.tar.gz")
+          assert len(tars) == 1, tars
+          with tarfile.open(tars[0], "w:gz") as tar:
+            for f in sorted(glob.glob("dist_roads/tiles/*.gz")):
+              tar.add(f, arcname=os.path.basename(f))
+          print("打包", tars[0], os.path.getsize(tars[0]))
+          EOF
       - name: 上傳暫存產物供合併發佈
         uses: actions/upload-artifact@v4
         with:

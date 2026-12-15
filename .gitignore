@@ -5,6 +5,9 @@ build/
 *.pbf
 *.tar.gz
 *.tar.zst
+*.bin
+*.bin.gz
+tw_roads*.bin*
 /data/
 staging/
 __pycache__/

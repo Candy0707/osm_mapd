@@ -74,8 +74,8 @@ func main() {
 		res := engine.Evaluate(gps, nil)
 		results = append(results, res)
 
-		if res.CurrentRoadName != "" {
-			seenRoads[res.CurrentRoadName] = true
+		if res.RoadName != "" {
+			seenRoads[res.RoadName] = true
 		}
 		if res.TrafficLightAheadValid {
 			tlHits++
@@ -115,7 +115,7 @@ func main() {
 		}
 
 		fmt.Printf("%-4d | %-14s | %-7.0f | %-12s | %-9s | %-8s | %-8s | %-11s\n",
-			i, res.CurrentRoadName, res.SpeedLimit*3.6, nextStr, turnStr, tlStr, stopStr, camStr)
+			i, res.RoadName, res.SpeedLimit*3.6, nextStr, turnStr, tlStr, stopStr, camStr)
 	}
 
 	if *outJSON != "" {

@@ -5,6 +5,7 @@ package matcher
 
 import (
 	"math"
+	"strings"
 
 	"github.com/Candy0707/osm_mapd/internal/geo"
 	"github.com/Candy0707/osm_mapd/internal/tile"
@@ -19,6 +20,7 @@ type pathSample struct {
 	bearing   float64
 	curvature float32
 	nodeID    int64
+	wayID     int64
 }
 
 // Evaluate 執行完整單幀評估，輸出可直接發佈給 CandyPilot 的 LiveMapDataSP。
@@ -41,9 +43,16 @@ func (e *Engine) Evaluate(gps types.GPSLocationIns, incidents []types.TrafficInc
 		return out
 	}
 
-	// 1. 填入當前道路基本資訊（路名、編號、當前速限）
-	out.CurrentRoadName = match.Way.Name
+	// 1. 填入當前道路基本資訊（路名、編號、當前速限、重疊狀態與 DTM 高度觀測值）
+	out.RoadName = match.Way.Name
 	out.Ref = match.Way.Ref
+	out.MapMatchAmbiguous = match.Ambiguous
+	out.StackedRoads = uint8(match.Stacked)
+	out.AdjacentRoads = uint8(match.Adjacent)
+	if h, ok := e.height.heightAbove(gps, match); ok {
+		out.HeightAboveGnd = float32(h)
+		out.HeightValid = true
+	}
 	if match.Way.MaxSpeedMPS > 0 {
 		out.SpeedLimitValid = true
 		out.SpeedLimit = match.Way.MaxSpeedMPS
@@ -58,9 +67,9 @@ func (e *Engine) Evaluate(gps types.GPSLocationIns, incidents []types.TrafficInc
 	// 4. 檢查前方紅綠燈與停止牌（比對節點 ID 與線段投影鄰近座標）
 	e.findUpcomingNodeFeatures(samples, tiles, &out)
 
-	// 5. 檢查前方測速照相（線段投影 + 行進方向過濾）
+	// 5. 檢查前方測速照相（綁定道路 + 線段投影 + 行進方向過濾）
 	cameras := e.loader.GetSurroundingCameras(gps.Latitude, gps.Longitude)
-	e.findUpcomingSpeedCamera(samples, cameras, &out)
+	e.findUpcomingSpeedCamera(samples, cameras, tiles, &out)
 
 	// 6. 檢查前方即時路況事件與路段車速（免金鑰公開來源，線段投影比對）
 	if len(incidents) > 0 {
@@ -111,6 +120,7 @@ func (e *Engine) traceUpcomingPath(match MatchResult, tiles []*tile.RoadTile, ou
 		bearing:   segBearing,
 		curvature: startCurv,
 		nodeID:    0,
+		wayID:     curWay.ID,
 	})
 
 	// 最多串接 12 段連續 Way，避免極端碎路段無限迴圈
@@ -133,6 +143,7 @@ func (e *Engine) traceUpcomingPath(match MatchResult, tiles []*tile.RoadTile, ou
 				bearing:   segBearing,
 				curvature: curv,
 				nodeID:    nd.ID,
+				wayID:     curWay.ID,
 			})
 			prevLat, prevLon = nd.Lat, nd.Lon
 			if cumDist >= e.lookaheadDistM {
@@ -144,12 +155,12 @@ func (e *Engine) traceUpcomingPath(match MatchResult, tiles []*tile.RoadTile, ou
 			break
 		}
 
-		// 抵達當前 Way 端點，透過共用 NodeID 尋找最平滑的下一條接續道路
+		// 抵達當前 Way 端點，透過共用 NodeID 尋找最平滑的下一條接續道路及其交會節點索引
 		endNode := curWay.Nodes[len(curWay.Nodes)-1]
 		if !forward {
 			endNode = curWay.Nodes[0]
 		}
-		nextWay, nextFwd := findNextConnectedWay(endNode.ID, segBearing, curWay, visitedWays, tiles)
+		nextWay, nextFwd, joinIdx := findNextConnectedWay(endNode.ID, segBearing, curWay, visitedWays, tiles)
 		if nextWay == nil {
 			break
 		}
@@ -163,33 +174,35 @@ func (e *Engine) traceUpcomingPath(match MatchResult, tiles []*tile.RoadTile, ou
 			out.SpeedLimitAheadDistance = float32(cumDist)
 		}
 
+		// 從交會節點 joinIdx 往行進方向繼續展開（修正 T 字路口從中間節點接續時跳回起點倒退的問題）
 		curWay = nextWay
 		forward = nextFwd
 		if forward {
-			nextIdx = 1
 			step = 1
 		} else {
-			nextIdx = len(curWay.Nodes) - 2
 			step = -1
 		}
+		nextIdx = joinIdx + step
 	}
 
 	return samples
 }
 
-// findNextConnectedWay 在所有已載入圖磚中尋找與 endNodeID 相連、方向最直且符合單行道規則的下一段路。
+// findNextConnectedWay 在所有已載入圖磚中尋找與 endNodeID 相連、方向最直且符合單行道規則的下一段路，
+// 並同時回傳交會節點在該路上的索引 bestIdx，避免 T 字路口展開時倒退回端點。
 func findNextConnectedWay(
 	endNodeID int64,
 	inBearing float64,
 	curWay *types.Way,
 	visited map[int64]bool,
 	tiles []*tile.RoadTile,
-) (*types.Way, bool) {
+) (*types.Way, bool, int) {
 	if endNodeID == 0 {
-		return nil, true
+		return nil, true, 0
 	}
 	var bestWay *types.Way
 	bestFwd := true
+	bestIdx := 0
 	bestPenalty := math.MaxFloat64
 
 	for _, t := range tiles {
@@ -198,7 +211,7 @@ func findNextConnectedWay(
 			if visited[cw.ID] || len(cw.Nodes) < 2 {
 				continue
 			}
-			// 檢查 endNodeID 是否位於 cw 的起點或終點（或是中間交叉節點）
+			// 檢查 endNodeID 是否位於 cw 的起點、終點或中間交叉節點
 			for idx, nd := range cw.Nodes {
 				if nd.ID != endNodeID {
 					continue
@@ -219,6 +232,7 @@ func findNextConnectedWay(
 							bestPenalty = p
 							bestWay = cw
 							bestFwd = true
+							bestIdx = idx
 						}
 					}
 				}
@@ -238,48 +252,105 @@ func findNextConnectedWay(
 							bestPenalty = p
 							bestWay = cw
 							bestFwd = false
+							bestIdx = idx
 						}
 					}
 				}
 			}
 		}
 	}
-	return bestWay, bestFwd
+	return bestWay, bestFwd, bestIdx
 }
 
-// computeCurvatureAndTurnSpeed 若圖磚未預計算曲率則現場補算，並生成等距曲率陣列與建議過彎車速。
+// 曲率重取樣參數：沿路徑每 1m 線性內插取點，以前後各 10m（總跨距 20m）的三點計算有號 Menger 曲率。
+// 已取消 10m 同號持續性濾波，避免連續 S 彎反折處曲率被歸零。
+const (
+	curvResampleM = 1.0
+	curvChordM    = 10.0
+)
+
+type curvPoint struct {
+	distM float64
+	k     float64
+}
+
+// resampledCurvature 沿展開路徑每 curvResampleM 公尺線性內插，並以前後各 curvChordM 公尺計算有號 Menger 曲率。
+func resampledCurvature(samples []pathSample) []curvPoint {
+	if len(samples) < 2 {
+		return nil
+	}
+	total := samples[len(samples)-1].distM
+	// 僅需計算至 550m（涵蓋 500m 曲率剖面與尾端前後弦長）
+	if total > 550.0 {
+		total = 550.0
+	}
+	n := int(total/curvResampleM) + 1
+	if n < 3 {
+		return nil
+	}
+	lat := make([]float64, n)
+	lon := make([]float64, n)
+	j := 0
+	for i := 0; i < n; i++ {
+		d := float64(i) * curvResampleM
+		for j < len(samples)-2 && samples[j+1].distM < d {
+			j++
+		}
+		a, b := samples[j], samples[j+1]
+		t := 0.0
+		if b.distM > a.distM {
+			t = (d - a.distM) / (b.distM - a.distM)
+		}
+		if t < 0 {
+			t = 0
+		} else if t > 1 {
+			t = 1
+		}
+		lat[i] = a.lat + (b.lat-a.lat)*t
+		lon[i] = a.lon + (b.lon-a.lon)*t
+	}
+	h := int(curvChordM / curvResampleM)
+	out := make([]curvPoint, n)
+	for i := 0; i < n; i++ {
+		var k float64
+		if i >= h && i < n-h {
+			k = float64(geo.SignedMengerCurvature(lat[i-h], lon[i-h], lat[i], lon[i], lat[i+h], lon[i+h]))
+		}
+		out[i] = curvPoint{distM: float64(i) * curvResampleM, k: k}
+	}
+	return out
+}
+
+// computeCurvatureAndTurnSpeed 生成等距曲率陣列與建議過彎車速（1m 重取樣 + ±10m 弦長，保留 S 彎特徵）。
 func (e *Engine) computeCurvatureAndTurnSpeed(samples []pathSample, out *types.LiveMapDataSP) {
-	if len(samples) == 0 {
+	cps := resampledCurvature(samples)
+	if len(cps) == 0 {
 		return
 	}
-	// 對未預計算曲率的節點進行三點 Menger 曲率補算
-	for i := 1; i < len(samples)-1; i++ {
-		if samples[i].curvature == 0 {
-			samples[i].curvature = geo.SignedMengerCurvature(
-				samples[i-1].lat, samples[i-1].lon,
-				samples[i].lat, samples[i].lon,
-				samples[i+1].lat, samples[i+1].lon,
-			)
-		}
+
+	h := int(curvChordM / curvResampleM)
+	if len(cps) > h {
+		out.CurrentCurvature = float32(cps[h].k)
+	} else {
+		out.CurrentCurvature = samples[0].curvature
 	}
 
-	out.CurrentCurvature = samples[0].curvature
 	maxAbsK := 0.0
-	maxKSigned := float32(0)
+	maxKSigned := 0.0
 	maxKDist := 0.0
 
 	// 收集等距曲率剖面（每 25m 一點，最遠 500m），並找出最急彎道
 	nextBucket := 0.0
-	for _, s := range samples {
-		absK := math.Abs(float64(s.curvature))
-		if s.distM <= 500.0 && absK > maxAbsK {
+	for _, c := range cps {
+		absK := math.Abs(c.k)
+		if c.distM <= 500.0 && absK > maxAbsK {
 			maxAbsK = absK
-			maxKSigned = s.curvature
-			maxKDist = s.distM
+			maxKSigned = c.k
+			maxKDist = c.distM
 		}
-		if s.distM >= nextBucket && nextBucket <= 500.0 {
-			out.UpcomingCurvatures = append(out.UpcomingCurvatures, s.curvature)
-			out.UpcomingCurvatureDistances = append(out.UpcomingCurvatureDistances, float32(s.distM))
+		if c.distM >= nextBucket && nextBucket <= 500.0 {
+			out.UpcomingCurvatures = append(out.UpcomingCurvatures, float32(c.k))
+			out.UpcomingCurvatureDistances = append(out.UpcomingCurvatureDistances, float32(c.distM))
 			nextBucket += e.curvatureStepDist
 		}
 	}
@@ -375,26 +446,134 @@ func (e *Engine) findUpcomingNodeFeatures(samples []pathSample, tiles []*tile.Ro
 	}
 }
 
-// findUpcomingSpeedCamera 在展開路徑前方 1000m 內以線段投影比對最近且方向相符的測速照相點。
-// 採用點對線段投影（ProjectPointToSegmentM），確保高速公路長直線路段（節點間距數百公尺）也能精準命中。
-func (e *Engine) findUpcomingSpeedCamera(samples []pathSample, cameras []types.SpeedCamera, out *types.LiveMapDataSP) {
+// camBinding 記錄測速照相吸附到的 OSM Way ID（首次遇到時計算並快取）。
+type camBinding struct {
+	wayID int64
+	ok    bool
+}
+
+const camBindRadiusM = 40.0
+
+// isUpperRoad 優先依道路高度層（Layer/Bridge）判斷是否為高架／國道／快速道路，
+// 並以道路等級與路名作為舊版 JSON 圖磚之備援。
+func isUpperRoad(w *types.Way) bool {
+	if w.Level() > 0 {
+		return true
+	}
+	if w.Highway == "motorway" || w.Highway == "motorway_link" || w.Highway == "trunk" || w.Highway == "trunk_link" {
+		return true
+	}
+	return strings.Contains(w.Name, "高架") || strings.Contains(w.Name, "國道") || strings.Contains(w.Name, "快速")
+}
+
+// bindCamera 將測速照相點吸附至 40m 內最合適的道路（綜合橫向距離、方向相容性與高架／平面地址提示），
+// 避免行駛於高架道路時誤報下方平面道路的測速點。
+func bindCamera(cam *types.SpeedCamera, tiles []*tile.RoadTile) camBinding {
+	hint := cam.RoadHint
+	wantUpper := strings.Contains(hint, "國道") || strings.Contains(hint, "橋上") || strings.Contains(hint, "快速") ||
+		(strings.Contains(hint, "高架") && !strings.Contains(hint, "高架下") && !strings.Contains(hint, "高架橋下"))
+	wantGround := strings.Contains(hint, "高架下") || strings.Contains(hint, "高架橋下") || strings.Contains(hint, "平面") ||
+		strings.Contains(hint, "地下道")
+
+	bestScore := math.MaxFloat64
+	var best camBinding
+
+	for _, t := range tiles {
+		for i := range t.Ways {
+			w := &t.Ways[i]
+			if len(w.Nodes) < 2 || !w.BBox.Contains(cam.Lat, cam.Lon, 0.0005) {
+				continue
+			}
+			for s := 0; s < len(w.Nodes)-1; s++ {
+				a, b := w.Nodes[s], w.Nodes[s+1]
+				d, _, _ := geo.ProjectPointToSegmentM(cam.Lat, cam.Lon, a.Lat, a.Lon, b.Lat, b.Lon)
+				if d > camBindRadiusM {
+					continue
+				}
+				score := d
+				if cam.BearingDeg >= 0 {
+					sb := geo.BearingDeg(a.Lat, a.Lon, b.Lat, b.Lon)
+					var dev float64
+					switch w.Oneway {
+					case 1:
+						dev = geo.AngleDiffDeg(sb, float64(cam.BearingDeg))
+					case -1:
+						dev = geo.AngleDiffDeg(math.Mod(sb+180.0, 360.0), float64(cam.BearingDeg))
+					default:
+						dev = math.Min(
+							geo.AngleDiffDeg(sb, float64(cam.BearingDeg)),
+							geo.AngleDiffDeg(math.Mod(sb+180.0, 360.0), float64(cam.BearingDeg)),
+						)
+					}
+					if dev > 90.0 {
+						score += 60.0 // 分隔道路對向車道
+					} else if dev > 60.0 {
+						score += 15.0 // 交叉道路
+					}
+				}
+				upper := isUpperRoad(w)
+				if wantUpper && !upper {
+					score += 20.0
+				}
+				if wantGround && upper {
+					score += 40.0
+				}
+				if w.Name != "" && strings.Contains(hint, w.Name) {
+					score -= 10.0
+				}
+				if score < bestScore {
+					bestScore = score
+					best = camBinding{wayID: w.ID, ok: true}
+				}
+			}
+		}
+	}
+	return best
+}
+
+// findUpcomingSpeedCamera 在展開路徑前方 1000m 內比對最近、方向相符且「綁定道路位於展開路徑上」的測速照相點。
+func (e *Engine) findUpcomingSpeedCamera(samples []pathSample, cameras []types.SpeedCamera, tiles []*tile.RoadTile, out *types.LiveMapDataSP) {
 	if len(samples) < 2 {
 		return
 	}
+	if e.camBind == nil {
+		e.camBind = make(map[string]camBinding)
+	}
+
+	onPath := make(map[int64]bool, 8)
+	for _, s := range samples {
+		if s.distM <= 1000.0 && s.wayID != 0 {
+			onPath[s.wayID] = true
+		}
+	}
+
 	bestDist := math.MaxFloat64
 	var bestCam *types.SpeedCamera
 
 	for i := range cameras {
 		cam := &cameras[i]
+		bd, ok := e.camBind[cam.ID]
+		if !ok {
+			bd = bindCamera(cam, tiles)
+			if bd.ok {
+				e.camBind[cam.ID] = bd
+			}
+		}
+		if !bd.ok || !onPath[bd.wayID] {
+			continue
+		}
+
 		for j := 1; j < len(samples); j++ {
 			sA := samples[j-1]
 			sB := samples[j]
 			if sA.distM > 1000.0 || sA.distM >= bestDist {
 				break
 			}
-			// 將測速照相座標投影至路徑線段 sA -> sB，取得垂直橫向距離與線段內比例 t
+			if sA.wayID != bd.wayID && sB.wayID != bd.wayID {
+				continue
+			}
+			// 將測速照相座標投影至對應道路之線段 sA -> sB
 			latDist, segT, segLen := geo.ProjectPointToSegmentM(cam.Lat, cam.Lon, sA.lat, sA.lon, sB.lat, sB.lon)
-			// 距離道路中心線 28 公尺內（涵蓋多車道與路側桿位偏移）
 			if latDist > 28.0 {
 				continue
 			}

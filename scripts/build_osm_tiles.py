@@ -138,6 +138,11 @@ def attach_curvatures(nodes: list[dict[str, Any]]) -> None:
     )
 
 
+def _feature_direction(tags: Any) -> str:
+  d = (tags.get("traffic_signals:direction") or tags.get("direction") or "").strip().lower()
+  return d if d in ("forward", "backward") else ""
+
+
 def build_from_pbf(pbf_path: Path, region_id: str, out_dir: Path, default_unit: str) -> Path:
   """使用 pyosmium 解析 .osm.pbf 並產出 0.25° 網格圖磚與 .tar.gz 壓縮包。"""
   import osmium  # type: ignore[import-not-found]
@@ -160,7 +165,7 @@ def build_from_pbf(pbf_path: Path, region_id: str, out_dir: Path, default_unit: 
         "kind": hw,
         "lat": lat,
         "lon": lon,
-        "direction": n.tags.get("direction", ""),
+        "direction": _feature_direction(n.tags),
       })
 
     def way(self, w: Any) -> None:
@@ -193,6 +198,10 @@ def build_from_pbf(pbf_path: Path, region_id: str, out_dir: Path, default_unit: 
         if m:
           lanes = min(16, int(float(m.group(1))))
 
+      try:
+        layer = max(-5, min(5, int(tags.get("layer") or 0)))
+      except ValueError:
+        layer = 0
       way_obj = {
         "id": int(w.id),
         "name": name,
@@ -202,6 +211,9 @@ def build_from_pbf(pbf_path: Path, region_id: str, out_dir: Path, default_unit: 
         "maxspeed_estimated": is_est,
         "oneway": parse_oneway(tags, hw),
         "lanes": lanes,
+        "layer": layer,
+        "bridge": tags.get("bridge") not in (None, "no"),
+        "tunnel": tags.get("tunnel") not in (None, "no"),
         "bbox": {
           "min_lat": min_lat,
           "min_lon": min_lon,
