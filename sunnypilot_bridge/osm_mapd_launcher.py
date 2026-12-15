@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-import cereal as messaging
+import openpilot.cereal.messaging as messaging
 from pathlib import Path
 from typing import Any
 from openpilot.common.params import Params
