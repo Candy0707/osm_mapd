@@ -145,8 +145,8 @@ def main() -> None:
     sys.exit(1)
 
   params = Params()
-  github_repo = (params.get("OsmMapdGithubRepo", encoding="utf-8") or "Candy0707/osm_mapd").strip()
-  gps_service = (params.get("OsmMapdGpsService", encoding="utf-8") or "gpsLocationIns").strip()
+  github_repo = params.get("OsmMapdGithubRepo")
+  gps_service = params.get("OsmMapdGpsService")
 
   bin_path = ensure_binary(github_repo)
   proc = subprocess.Popen(
