@@ -31,10 +31,12 @@ jobs:
           make build-amd64
           make build-tracktest
           sha256sum bin/* > bin/SHA256SUMS.txt
-      - name: 發佈執行檔至 GitHub Releases（僅限 Tag v*）
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: 發佈執行檔至 GitHub Releases
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'bin-latest' }}
+          make_latest: true
           files: |
             bin/osm_mapd-linux-arm64
             bin/osm_mapd-linux-amd64

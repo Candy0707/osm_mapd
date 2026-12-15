@@ -42,6 +42,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: cameras-latest
+          make_latest: false
           name: "CandyPilot Speed Cameras (Daily Latest)"
           body: "每日自動由公開資料（台灣警政署 7320 + 全球 OSM）合併去重建置之測速照相圖磚。Author: Candy"
           files: |

@@ -94,6 +94,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: maps-latest
+          make_latest: false
           name: "CandyPilot OSM Regional Maps (Latest)"
           body: "每週自動建置之全球分區 OSM 圖資（含路名、速限、下個速限、曲率、紅綠燈、停止牌）。Author: Candy"
           files: |
