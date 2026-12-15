@@ -24,7 +24,6 @@ type pathSample struct {
 // Evaluate 執行完整單幀評估，輸出可直接發佈給 CandyPilot 的 LiveMapDataSP。
 func (e *Engine) Evaluate(gps types.GPSLocationIns, incidents []types.TrafficIncident) types.LiveMapDataSP {
 	out := types.LiveMapDataSP{
-		LastGPSTimestamp:          gps.UnixTimestampMillis,
 		LastGPSLatitude:           gps.Latitude,
 		LastGPSLongitude:          gps.Longitude,
 		LastGPSSpeed:              gps.Speed,

@@ -109,7 +109,6 @@ def publish_live_map_data_sp(pm: Any, payload: dict[str, Any], valid: bool) -> N
   assign_if_exists(m, "turnSpeedLimitEndDistance", float(payload.get("turn_speed_limit_end_distance", 0.0)))
   assign_if_exists(m, "turnSpeedLimitSign", int(payload.get("turn_speed_limit_sign", 0)))
 
-  assign_if_exists(m, "lastGpsTimestamp", int(payload.get("last_gps_timestamp", 0)))
   assign_if_exists(m, "lastGpsLatitude", float(payload.get("last_gps_latitude", 0.0)))
   assign_if_exists(m, "lastGpsLongitude", float(payload.get("last_gps_longitude", 0.0)))
   assign_if_exists(m, "lastGpsSpeed", float(payload.get("last_gps_speed", 0.0)))
@@ -145,8 +144,8 @@ def publish_live_map_data_sp(pm: Any, payload: dict[str, Any], valid: bool) -> N
 
 def main() -> None:
   params = Params()
-  github_repo = params.get("OsmMapdGithubRepo")
-  gps_service = params.get("OsmMapdGpsService")
+  github_repo = params.get("OsmMapdGithubRepo", return_default=True)
+  gps_service = params.get("OsmMapdGpsService", return_default=True)
 
   bin_path = ensure_binary(github_repo)
   proc = subprocess.Popen(
@@ -182,7 +181,6 @@ def main() -> None:
         gps = sm[gps_service]
         if gps.hasFix:
           req = {
-            "unix_timestamp_millis": int(gps.unixTimestampMillis),
             "latitude": float(gps.latitude),
             "longitude": float(gps.longitude),
             "altitude": float(gps.altitude),

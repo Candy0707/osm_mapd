@@ -215,12 +215,7 @@ func loadCSVTrack(path string) ([]types.GPSLocationIns, error) {
 		if idx, ok := col["bearing_deg"]; ok && idx < len(row) {
 			brng, _ = strconv.ParseFloat(row[idx], 64)
 		}
-		ts := int64(len(pts) * 1000)
-		if idx, ok := col["timestamp_ms"]; ok && idx < len(row) {
-			ts, _ = strconv.ParseInt(row[idx], 10, 64)
-		}
 		pts = append(pts, types.GPSLocationIns{
-			UnixTimestampMillis: ts,
 			Latitude:            lat,
 			Longitude:           lon,
 			Speed:               float32(spd),
@@ -250,9 +245,8 @@ func loadGPXTrack(path string) ([]types.GPSLocationIns, error) {
 		return nil, err
 	}
 	pts := make([]types.GPSLocationIns, 0, len(doc.TrkPts))
-	for i, p := range doc.TrkPts {
+	for _, p := range doc.TrkPts {
 		pts = append(pts, types.GPSLocationIns{
-			UnixTimestampMillis: int64(i * 1000),
 			Latitude:            p.Lat,
 			Longitude:           p.Lon,
 			Speed:               12.0,

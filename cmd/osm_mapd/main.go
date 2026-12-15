@@ -120,7 +120,9 @@ func main() {
 			continue
 		}
 
+		// 若無有效定位，仍回傳空結構以維持 Socket 請求/回應配對，避免橋接端卡死
 		if !gps.HasFix {
+			_ = bus.PublishLiveMapDataSP(types.LiveMapDataSP{})
 			continue
 		}
 

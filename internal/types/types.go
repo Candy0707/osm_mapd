@@ -7,7 +7,6 @@ import "time"
 // GPSLocationIns 對應 CandyPilot cereal 中的 `gpsLocationIns` 慣導融合定位訊息。
 // 單位與 openpilot 標準 GpsLocationData 一致（公尺、度、m/s、毫秒）。
 type GPSLocationIns struct {
-	UnixTimestampMillis int64   `json:"unix_timestamp_millis"` // UTC 毫秒時間戳
 	Latitude            float64 `json:"latitude"`              // 緯度 (deg, WGS84)
 	Longitude           float64 `json:"longitude"`             // 經度 (deg, WGS84)
 	Altitude            float64 `json:"altitude"`              // 海拔高度 (m)
@@ -122,7 +121,6 @@ type LiveMapDataSP struct {
 	TurnSpeedLimitEndDistance float32 `json:"turn_speed_limit_end_distance"` // m
 	TurnSpeedLimitSign        int8    `json:"turn_speed_limit_sign"`         // +1 左彎, -1 右彎, 0 直線
 
-	LastGPSTimestamp          int64   `json:"last_gps_timestamp"`
 	LastGPSLatitude           float64 `json:"last_gps_latitude"`
 	LastGPSLongitude          float64 `json:"last_gps_longitude"`
 	LastGPSSpeed              float32 `json:"last_gps_speed"`
