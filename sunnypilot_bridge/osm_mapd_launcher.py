@@ -6,7 +6,7 @@
 1. 檢查並啟動編譯好的 Go ARM64 靜態執行檔（若不存在則自動由 GitHub Releases bin-latest 下載）。
 2. 透過 CandyPilot 原生 cereal SubMaster 訂閱 `gpsLocationIns`。
 3. 經由 /dev/shm/osm_mapd_cereal.sock 零磁碟 I/O 傳遞給 Go 引擎，
-   再將回傳結果封裝成原生 Cap'n Proto `liveMapDataSP` 發佈至 msgq。
+   並無論 GPS 是否有定位或更新，固定以 10 Hz 發佈原生 Cap'n Proto `liveMapDataSP`（以 `valid` 控制有效性）。
 
 Author: Candy
 """
@@ -98,46 +98,50 @@ def publish_live_map_data_sp(pm: Any, payload: dict[str, Any], valid: bool) -> N
   assign_if_exists(m, "speedLimitAhead", float(payload.get("speed_limit_ahead", 0.0)))
   assign_if_exists(m, "speedLimitAheadDistance", float(payload.get("speed_limit_ahead_distance", 0.0)))
 
-  # 同時相容 CandyPilot 的 roadName (@5) 與上游 sunnypilot 的 currentRoadName
   road_name = str(payload.get("current_road_name", ""))
   assign_if_exists(m, "roadName", road_name)
   assign_if_exists(m, "currentRoadName", road_name)
-
-  # --- CandyPilot 擴充欄位 (@6 ~ @26：彎道、紅綠燈、停止牌、測速照相、即時路況、曲率) ---
-  assign_if_exists(m, "turnSpeedLimitValid", bool(payload.get("turn_speed_limit_valid", False)))
-  assign_if_exists(m, "turnSpeedLimit", float(payload.get("turn_speed_limit", 0.0)))
-  assign_if_exists(m, "turnSpeedLimitEndDistance", float(payload.get("turn_speed_limit_end_distance", 0.0)))
-  assign_if_exists(m, "turnSpeedLimitSign", int(payload.get("turn_speed_limit_sign", 0)))
-
-  assign_if_exists(m, "lastGpsLatitude", float(payload.get("last_gps_latitude", 0.0)))
-  assign_if_exists(m, "lastGpsLongitude", float(payload.get("last_gps_longitude", 0.0)))
-  assign_if_exists(m, "lastGpsSpeed", float(payload.get("last_gps_speed", 0.0)))
-  assign_if_exists(m, "lastGpsBearingDeg", float(payload.get("last_gps_bearing_deg", 0.0)))
-  assign_if_exists(m, "lastGpsAccuracy", float(payload.get("last_gps_accuracy", 0.0)))
-  assign_if_exists(m, "lastGpsBearingAccuracyDeg", float(payload.get("last_gps_bearing_accuracy_deg", 0.0)))
   assign_if_exists(m, "ref", str(payload.get("ref", "")))
 
-  assign_if_exists(m, "trafficLightAheadValid", bool(payload.get("traffic_light_ahead_valid", False)))
-  assign_if_exists(m, "trafficLightAheadDistance", float(payload.get("traffic_light_ahead_distance", 0.0)))
-  assign_if_exists(m, "stopSignAheadValid", bool(payload.get("stop_sign_ahead_valid", False)))
-  assign_if_exists(m, "stopSignAheadDistance", float(payload.get("stop_sign_ahead_distance", 0.0)))
+  # --- 彎道速限 (turnSpeed 子結構或扁平欄位) ---
+  ts_target = m.turnSpeed if hasattr(m, "turnSpeed") else m
+  assign_if_exists(ts_target, "turnSpeedLimitValid", bool(payload.get("turn_speed_limit_valid", False)))
+  assign_if_exists(ts_target, "turnSpeedLimit", float(payload.get("turn_speed_limit", 0.0)))
+  assign_if_exists(ts_target, "turnSpeedLimitEndDistance", float(payload.get("turn_speed_limit_end_distance", 0.0)))
+  assign_if_exists(ts_target, "turnSpeedLimitSign", int(payload.get("turn_speed_limit_sign", 0)))
 
-  assign_if_exists(m, "speedCameraAheadValid", bool(payload.get("speed_camera_ahead_valid", False)))
-  assign_if_exists(m, "speedCameraAheadDistance", float(payload.get("speed_camera_ahead_distance", 0.0)))
-  assign_if_exists(m, "speedCameraAheadSpeedLimit", float(payload.get("speed_camera_ahead_speed_limit", 0.0)))
-  assign_if_exists(m, "speedCameraAheadType", int(payload.get("speed_camera_ahead_type", 0)))
+  # --- 紅綠燈 (trafficLightAhead 子結構或扁平欄位) ---
+  tl_target = m.trafficLightAhead if hasattr(m, "trafficLightAhead") else m
+  assign_if_exists(tl_target, "trafficLightAheadValid", bool(payload.get("traffic_light_ahead_valid", False)))
+  assign_if_exists(tl_target, "trafficLightAheadDistance", float(payload.get("traffic_light_ahead_distance", 0.0)))
 
-  assign_if_exists(m, "trafficIncidentAheadValid", bool(payload.get("traffic_incident_ahead_valid", False)))
-  assign_if_exists(m, "trafficIncidentAheadDistance", float(payload.get("traffic_incident_ahead_distance", 0.0)))
-  assign_if_exists(m, "trafficIncidentAheadType", str(payload.get("traffic_incident_ahead_type", "")))
-  assign_if_exists(m, "trafficLiveSpeedMps", float(payload.get("traffic_live_speed_mps", 0.0)))
+  # --- 停止牌 (stopSignAhead 子結構或扁平欄位) ---
+  ss_target = m.stopSignAhead if hasattr(m, "stopSignAhead") else m
+  assign_if_exists(ss_target, "stopSignAheadValid", bool(payload.get("stop_sign_ahead_valid", False)))
+  assign_if_exists(ss_target, "stopSignAheadDistance", float(payload.get("stop_sign_ahead_distance", 0.0)))
 
-  assign_if_exists(m, "currentCurvature", float(payload.get("current_curvature", 0.0)))
-  assign_if_exists(m, "maxUpcomingCurvature", float(payload.get("max_upcoming_curvature", 0.0)))
-  if hasattr(m, "upcomingCurvatures") and payload.get("upcoming_curvatures"):
-    m.upcomingCurvatures = [float(v) for v in payload["upcoming_curvatures"]]
-  if hasattr(m, "upcomingCurvatureDistances") and payload.get("upcoming_curvature_distances"):
-    m.upcomingCurvatureDistances = [float(v) for v in payload["upcoming_curvature_distances"]]
+  # --- 測速照相 (speedCameraAhead 子結構或扁平欄位) ---
+  sc_target = m.speedCameraAhead if hasattr(m, "speedCameraAhead") else m
+  assign_if_exists(sc_target, "speedCameraAheadValid", bool(payload.get("speed_camera_ahead_valid", False)))
+  assign_if_exists(sc_target, "speedCameraAheadDistance", float(payload.get("speed_camera_ahead_distance", 0.0)))
+  assign_if_exists(sc_target, "speedCameraAheadSpeedLimit", float(payload.get("speed_camera_ahead_speed_limit", 0.0)))
+  assign_if_exists(sc_target, "speedCameraAheadType", int(payload.get("speed_camera_ahead_type", 0)))
+
+  # --- 即時路況 (trafficIncidentAhead 子結構或扁平欄位) ---
+  ti_target = m.trafficIncidentAhead if hasattr(m, "trafficIncidentAhead") else m
+  assign_if_exists(ti_target, "trafficIncidentAheadValid", bool(payload.get("traffic_incident_ahead_valid", False)))
+  assign_if_exists(ti_target, "trafficIncidentAheadDistance", float(payload.get("traffic_incident_ahead_distance", 0.0)))
+  assign_if_exists(ti_target, "trafficIncidentAheadType", str(payload.get("traffic_incident_ahead_type", "")))
+  assign_if_exists(ti_target, "trafficLiveSpeedMps", float(payload.get("traffic_live_speed_mps", 0.0)))
+
+  # --- 曲率 (curvature 子結構或扁平欄位) ---
+  cv_target = m.curvature if hasattr(m, "curvature") else m
+  assign_if_exists(cv_target, "currentCurvature", float(payload.get("current_curvature", 0.0)))
+  assign_if_exists(cv_target, "maxUpcomingCurvature", float(payload.get("max_upcoming_curvature", 0.0)))
+  if hasattr(cv_target, "upcomingCurvatures") and payload.get("upcoming_curvatures"):
+    cv_target.upcomingCurvatures = [float(v) for v in payload["upcoming_curvatures"]]
+  if hasattr(cv_target, "upcomingCurvatureDistances") and payload.get("upcoming_curvature_distances"):
+    cv_target.upcomingCurvatureDistances = [float(v) for v in payload["upcoming_curvature_distances"]]
 
   pm.send("liveMapDataSP", dat)
 
