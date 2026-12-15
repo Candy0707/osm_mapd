@@ -1,0 +1,49 @@
+# 每日自動更新公開測速照相資料庫並發佈至 GitHub Releases (cameras-latest)
+# Author: Candy
+name: Build Daily Speed Cameras
+
+on:
+  schedule:
+    # 每日 UTC 03:00（台灣時間每日 11:00）自動執行
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "指定分區 ID（預設 all）"
+        required: false
+        default: "all"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish-cameras:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 抓取台灣警政署 7320 與全球 OSM 測速點並合併去重
+        run: |
+          python3 scripts/build_speed_cameras.py \
+            --regions-config config/regions.json \
+            --region "${{ github.event.inputs.region || 'all' }}" \
+            --out-dir dist_cameras
+      - name: 產生 cameras-manifest.json 與 SHA256
+        run: |
+          python3 scripts/generate_manifest.py \
+            --artifacts-dir dist_cameras \
+            --prefix "cameras_" \
+            --repo "${{ github.repository }}" \
+            --release-tag "cameras-latest" \
+            --output dist_cameras/cameras-manifest.json
+      - name: 發佈至 GitHub Releases (cameras-latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: cameras-latest
+          name: "CandyPilot Speed Cameras (Daily Latest)"
+          body: "每日自動由公開資料（台灣警政署 7320 + 全球 OSM）合併去重建置之測速照相圖磚。Author: Candy"
+          files: |
+            dist_cameras/cameras_*.tar.gz
+            dist_cameras/cameras-manifest.json

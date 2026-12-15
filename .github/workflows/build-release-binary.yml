@@ -1,0 +1,42 @@
+# 自動測試、離線 GPS 軌跡回歸驗證與 Linux ARM64/AMD64 靜態執行檔編譯發佈
+# Author: Candy
+name: Build and Release osm_mapd Binary
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - name: Go 靜態檢查與單元測試
+        run: |
+          make vet
+          make test
+      - name: 執行高雄範例離線 GPS 軌跡回歸測試
+        run: make track-smoke
+      - name: 交叉編譯 Comma 3/3X (ARM64) 與 AMD64 靜態執行檔
+        run: |
+          make build-arm64
+          make build-amd64
+          make build-tracktest
+          sha256sum bin/* > bin/SHA256SUMS.txt
+      - name: 發佈執行檔至 GitHub Releases（僅限 Tag v*）
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            bin/osm_mapd-linux-arm64
+            bin/osm_mapd-linux-amd64
+            bin/tracktest
+            bin/SHA256SUMS.txt

@@ -1,0 +1,101 @@
+# 每週自動建置全球分區 OSM 離線圖資並發佈至 GitHub Releases (maps-latest)
+# Author: Candy
+name: Build Weekly OSM Regional Maps
+
+on:
+  schedule:
+    # 每週日 UTC 02:00（台灣時間每週日 10:00）自動執行
+    - cron: "0 2 * * 0"
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "指定單一分區 ID（留空或填 all 建置所有啟用分區）"
+        required: false
+        default: "asia/taiwan"
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 從 config/regions.json 產生全球分區建置矩陣
+        id: gen
+        run: |
+          python3 - << 'EOF'
+          import json, os
+          cfg = json.load(open("config/regions.json", encoding="utf-8"))
+          target = os.environ.get("TARGET_REGION", "all").strip()
+          items = [
+            {"id": r["id"], "pbf_url": r["pbf_url"], "unit": r.get("default_speed_unit", "kmh")}
+            for r in cfg["regions"]
+            if r.get("enabled", True) and (target in ("", "all") or r["id"] == target)
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            out.write(f"matrix={json.dumps({'include': items})}\n")
+          EOF
+        env:
+          TARGET_REGION: ${{ github.event.inputs.region || 'all' }}
+
+  build-region:
+    needs: prepare-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 安裝 pyosmium
+        run: pip install --no-cache-dir osmium
+      - name: 下載 Geofabrik PBF (${{ matrix.id }})
+        run: |
+          mkdir -p build_pbf dist_roads
+          curl -fSL "${{ matrix.pbf_url }}" -o build_pbf/region.osm.pbf
+      - name: 提取道路特徵與 0.25° 網格切片
+        run: |
+          python3 scripts/build_osm_tiles.py \
+            --pbf build_pbf/region.osm.pbf \
+            --region "${{ matrix.id }}" \
+            --unit "${{ matrix.unit }}" \
+            --out-dir dist_roads
+      - name: 上傳暫存產物供合併發佈
+        uses: actions/upload-artifact@v4
+        with:
+          name: roads-${{ strategy.job-index }}
+          path: dist_roads/roads_*.tar.gz
+
+  publish-release:
+    needs: build-region
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 下載所有分區壓縮包
+        uses: actions/download-artifact@v4
+        with:
+          pattern: roads-*
+          merge-multiple: true
+          path: release_assets
+      - name: 產生 manifest.json 與 SHA256
+        run: |
+          python3 scripts/generate_manifest.py \
+            --artifacts-dir release_assets \
+            --prefix "roads_" \
+            --repo "${{ github.repository }}" \
+            --release-tag "maps-latest" \
+            --output release_assets/manifest.json
+      - name: 發佈至 GitHub Releases (maps-latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: maps-latest
+          name: "CandyPilot OSM Regional Maps (Latest)"
+          body: "每週自動建置之全球分區 OSM 圖資（含路名、速限、下個速限、曲率、紅綠燈、停止牌）。Author: Candy"
+          files: |
+            release_assets/roads_*.tar.gz
+            release_assets/manifest.json

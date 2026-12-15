@@ -1,0 +1,12 @@
+# 編譯產物與暫存圖資
+bin/
+dist/
+build/
+*.pbf
+*.tar.gz
+*.tar.zst
+/data/
+staging/
+__pycache__/
+*.pyc
+.DS_Store
