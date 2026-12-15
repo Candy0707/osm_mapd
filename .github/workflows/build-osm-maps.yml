@@ -73,6 +73,8 @@ jobs:
           key: tw-dtm-20m-2026
       - name: 台灣：TWRD 單檔＋DTM 地面高程
         if: matrix.id == 'asia/taiwan'
+        env:
+          DTM_RELEASE_URL: https://github.com/${{ github.repository }}/releases/download/dtm-base/tw_dtm_20m.tar.gz
         run: |
           pip install --no-cache-dir numpy pyproj
           python3 scripts/build_tw_roads.py --pbf build_pbf/region.osm.pbf --out dist_roads/tiles

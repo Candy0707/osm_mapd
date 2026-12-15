@@ -21,6 +21,7 @@ import sys
 import tarfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -180,11 +181,24 @@ def make_transformers():
   return out
 
 
+def _encode_url(url: str) -> str:
+  """將含有中文字元或空白的 URL 路徑正確 percent-encoding，避免 http.client ASCII 編碼錯誤。"""
+  parts = urllib.parse.urlsplit(url)
+  return urllib.parse.urlunsplit((
+    parts.scheme,
+    parts.netloc,
+    urllib.parse.quote(parts.path, safe="/:%@!$&'()*+,;=-._~"),
+    urllib.parse.quote(parts.query, safe="=&/:%@!$'()*+,;?-._~"),
+    urllib.parse.quote(parts.fragment, safe="/:%@!$&'()*+,;=-._~"),
+  ))
+
+
 def _download_file(url: str, dest: str, timeout: int = 600, retries: int = 2) -> None:
   """以標準瀏覽器標頭下載檔案，含重試與清楚的錯誤網址記錄。"""
+  encoded_url = _encode_url(url)
   last_err: Exception | None = None
   for attempt in range(1, retries + 1):
-    req = urllib.request.Request(url, headers=BROWSER_HEADERS)
+    req = urllib.request.Request(encoded_url, headers=BROWSER_HEADERS)
     try:
       with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest + ".tmp", "wb") as f:
         while chunk := resp.read(1 << 20):
