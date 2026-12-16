@@ -1,4 +1,3 @@
-```python
 #!/usr/bin/env python3
 """為 tw_roads.bin.gz 產生內政部 20m DTM 道路點地面高程（tw_roads_ground.bin.gz / TWGH 格式）。
 
@@ -361,4 +360,3 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
   sys.exit(main())
-```
