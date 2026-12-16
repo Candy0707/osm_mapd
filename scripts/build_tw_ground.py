@@ -1,3 +1,4 @@
+```python
 #!/usr/bin/env python3
 """為 tw_roads.bin.gz 產生內政部 20m DTM 道路點地面高程（tw_roads_ground.bin.gz / TWGH 格式）。
 
@@ -82,12 +83,24 @@ def _parse_asc(text: str):
   return (x0 + (xs + 0.5) * cs).ravel(), (y0 + (ys + 0.5) * cs).ravel(), z.ravel()
 
 
+SKIP_EXTS = {
+  ".hdr", ".xml", ".prj", ".tfw", ".jgw", ".dbf", ".shp", ".shx", ".cpg",
+  ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".jpg", ".jpeg", ".png", ".bmp",
+  ".ovr", ".aux", ".md", ".html", ".json", ".qml", ".sld", ".lyr", ".tif", ".tiff",
+}
+_XYZ_LINE_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)[\s,]+(-?\d+(?:\.\d+)?)[\s,]+(-?\d+(?:\.\d+)?)\s*$")
+
+
 def _parse_xyz(text: str):
-  vals = np.array(re.findall(r"-?\d+(?:\.\d+)?", text), dtype=np.float64)
-  # 只取每行三個數字的檔：長度須為 3 的倍數
-  if len(vals) < 3:
+  # 只擷取嚴格為「每行三個數字（E N H 或 N E H）」的資料列，避免把檔頭/日期/代碼混入座標
+  rows = []
+  for line in text.splitlines():
+    m = _XYZ_LINE_RE.match(line)
+    if m:
+      rows.append((float(m.group(1)), float(m.group(2)), float(m.group(3))))
+  if len(rows) < 4:
     return None
-  vals = vals[: len(vals) // 3 * 3].reshape(-1, 3)
+  vals = np.array(rows, dtype=np.float64)
   a, b, h = vals[:, 0], vals[:, 1], vals[:, 2]
   if np.median(a) > 1_000_000:  # 第一欄是 N（TWD97 N 約 2.4e6～2.9e6，E 約 1.5e5～3.6e5）
     a, b = b, a
@@ -95,17 +108,21 @@ def _parse_xyz(text: str):
 
 
 def read_grid(name: str, blob: bytes):
-  """回傳 (E, N, H) 陣列；不認得的格式回傳 None"""
+  """回傳 (E, N, H) 陣列；不認得的格式或非高程檔回傳 None"""
+  ext = os.path.splitext(name)[1].lower()
+  if ext in SKIP_EXTS:
+    return None
+  # 略過明顯二進位檔（含 NUL byte）
+  if b"\x00" in blob[:1024]:
+    return None
   try:
     text = blob.decode("utf-8")
   except UnicodeDecodeError:
     text = blob.decode("cp950", errors="ignore")
-  head = text[:200].lower()
-  if "ncols" in head:
+  head = text[:512].lower()
+  if "ncols" in head and "nrows" in head:
     return _parse_asc(text)
-  # 跳過表頭行（非數字開頭）
-  body = "\n".join(l for l in text.splitlines() if l[:1].isdigit() or l[:1] in "-.")
-  return _parse_xyz(body)
+  return _parse_xyz(text)
 
 
 def iter_dtm_files(paths):
@@ -138,16 +155,26 @@ def sample(lat, lon, ground, files, transformers):
     if g is None:
       continue
     e, n, h = (np.asarray(x, dtype=np.float64) for x in g)
-    ok = np.isfinite(h)
+    # 嚴格過濾台灣本島＋離島 TWD97 TM2 合理座標與海拔範圍，避免異常點撐爆記憶體
+    ok = (
+      np.isfinite(e) & np.isfinite(n) & np.isfinite(h)
+      & (e >= 50_000.0) & (e <= 500_000.0)
+      & (n >= 2_350_000.0) & (n <= 2_950_000.0)
+      & (h >= -500.0) & (h <= 4_500.0)
+    )
     e, n, h = e[ok], n[ok], h[ok]
-    if len(h) == 0:
+    if len(h) < 4:
       continue
     zone = 119 if any(k in src + fname for k in ZONE119) else 121
     tf = transformers[zone]
     e0, n0 = e.min(), n.min()
     ix = np.rint((e - e0) / CELL).astype(np.int64)
     iy = np.rint((n - n0) / CELL).astype(np.int64)
-    grid = np.full((iy.max() + 1, ix.max() + 1), np.nan, dtype=np.float32)
+    ny, nx = int(iy.max()) + 1, int(ix.max()) + 1
+    if nx <= 1 or ny <= 1 or nx * ny > 60_000_000:
+      log(f"  [略過異常格網] {src}/{fname}：shape=({ny}, {nx}), pts={len(h)}")
+      continue
+    grid = np.full((ny, nx), np.nan, dtype=np.float32)
     grid[iy, ix] = h
     # 道路點 → TM2
     todo = np.flatnonzero(ground == NO_GROUND)
@@ -334,3 +361,4 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
   sys.exit(main())
+```
