@@ -103,7 +103,7 @@ type NodeFeature struct {
 	WayIDs    []int64     `json:"way_ids,omitempty"`   // 關聯之 OSM Way ID
 }
 
-// CameraType 定義測速照相類型（對應 LiveMapDataSP.speedCameraAheadType）。
+// CameraType 定義測速照相類型（內部離線圖磚仍維持 uint8 節省空間，輸出至 LiveMapDataSP 時轉為中文字串）。
 type CameraType uint8
 
 const (
@@ -112,6 +112,20 @@ const (
 	CameraTypeAverage  CameraType = 2 // 區間測速
 	CameraTypeRedLight CameraType = 3 // 闖紅燈 / 科技執法
 )
+
+// String 回傳測速照相類型的顯示名稱（對應 LiveMapDataSP.speedCameraAhead.speedCameraAheadType）。
+func (c CameraType) String() string {
+	switch c {
+	case CameraTypeFixed:
+		return "固定測速"
+	case CameraTypeAverage:
+		return "區間測速"
+	case CameraTypeRedLight:
+		return "科技執法"
+	default:
+		return "測速照相"
+	}
+}
 
 // SpeedCamera 表示一筆經合併去重後的公開測速照相點。
 type SpeedCamera struct {
@@ -126,18 +140,65 @@ type SpeedCamera struct {
 	SectionLenM   float32    `json:"section_len_m,omitempty"` // 區間測速長度 (m)
 }
 
-// TrafficIncident 表示一筆免金鑰公開即時路況事件（警廣 / 高公局 1968 TISV）。
+// TrafficIncident 表示一筆免金鑰公開即時路況事件（警廣 / 高公局 1968 LiveEvents & 1min_incident）。
 type TrafficIncident struct {
-	ID           string    `json:"id"`             // 事件編號
-	Source       string    `json:"source"`         // 來源（tw_pbs / tw_freeway_1968）
-	Category     string    `json:"category"`       // 事件類別（事故/施工/壅塞/掉落物/管制）
-	RoadName     string    `json:"road_name"`      // 道路名稱（如 國道1號）
-	Description  string    `json:"description"`    // 簡短描述
-	Lat          float64   `json:"lat"`            // 緯度
-	Lon          float64   `json:"lon"`            // 經度
-	LiveSpeedMPS float32   `json:"live_speed_mps"` // 路段即時車速 (m/s, 0=無資料)
-	UpdatedAt    time.Time `json:"updated_at"`     // 資料更新時間
-	ExpiresAt    time.Time `json:"expires_at"`     // 本地 TTL 過期時間（斷網自動失效）
+	ID           string    `json:"id"`                      // 事件編號
+	Source       string    `json:"source"`                  // 來源（tw_pbs / tw_freeway_1968 / tw_freeway_1968_1min）
+	Category     string    `json:"category"`                // 事件類別（事故/施工/壅塞/掉落物/管制）
+	RoadName     string    `json:"road_name"`               // 道路名稱（如 國道1號、台62線）
+	Description  string    `json:"description"`             // 簡短描述 / inc_location
+	FreewayID    string    `json:"freeway_id,omitempty"`    // 國道編號（1~10, N1H, N3K, N3A, N3N）
+	ExpresswayID string    `json:"expressway_id,omitempty"` // 快速公路編號（62~88）
+	DirectionID  int       `json:"direction_id,omitempty"`  // 行車方向（1=東, 2=西, 3=南, 4=北, 5=橫向, 6=縱向）
+	Lat          float64   `json:"lat"`                     // 緯度（0 表示無座標，改以道路編號+方向比對）
+	Lon          float64   `json:"lon"`                     // 經度
+	UpdatedAt    time.Time `json:"updated_at"`              // 資料更新時間
+	ExpiresAt    time.Time `json:"expires_at"`              // 本地 TTL 過期時間（斷網自動失效）
+}
+
+// CMSMessage 表示一筆高公局資訊可變標誌（CMS.xml + CMSLive.xml）即時顯示訊息。
+type CMSMessage struct {
+	ID            string    `json:"id"`
+	CMSID         string    `json:"cms_id"`
+	Lat           float64   `json:"lat"`
+	Lon           float64   `json:"lon"`
+	RoadName      string    `json:"road_name"`
+	RoadDirection string    `json:"road_direction"` // N / S / E / W / 雙向...
+	RoadClass     int       `json:"road_class"`     // 0:國道, 1:快速道路, ...
+	LocationMile  string    `json:"location_mile"`
+	TypeCode      int       `json:"type_code"` // 1:旅行時間, 2:壅塞, 3:事故, 4:施工, 5:停車, 7:其他
+	TypeLabel     string    `json:"type_label"`
+	Text          string    `json:"text"`
+	Priority      int       `json:"priority"` // 1 最優先
+	UpdatedAt     time.Time `json:"updated_at"`
+	ExpiresAt     time.Time `json:"expires_at"`
+}
+
+// VDReading 表示一筆高公局車輛偵測器（VD.xml + VDLive.xml）即時車流資料。
+type VDReading struct {
+	ID            string    `json:"id"`
+	VDID          string    `json:"vd_id"`
+	Lat           float64   `json:"lat"`
+	Lon           float64   `json:"lon"`
+	Bearing       string    `json:"bearing"`        // N / NE / E / SE / S / SW / W / NW
+	RoadDirection string    `json:"road_direction"` // 道路方向
+	BiDirectional bool      `json:"bi_directional"` // 0:單向, 1:雙向
+	DetectionType int       `json:"detection_type"` // 1:主線, 2:匝道, 3:其他路段, 4:路口
+	RoadName      string    `json:"road_name"`
+	RoadClass     int       `json:"road_class"`
+	LocationMile  string    `json:"location_mile"`
+	SpeedMPS      float32   `json:"speed_mps"`   // 平均車速 (m/s)
+	Occupancy     float32   `json:"occupancy"`   // 平均佔有率 (%)
+	RoadClosed    bool      `json:"road_closed"` // Speed == -1（道路封閉）
+	UpdatedAt     time.Time `json:"updated_at"`
+	ExpiresAt     time.Time `json:"expires_at"`
+}
+
+// TrafficSnapshot 打包即時路況事件、CMS 看板與 VD 車流快照，供單幀匹配使用。
+type TrafficSnapshot struct {
+	Incidents []TrafficIncident
+	CMS       []CMSMessage
+	VD        []VDReading
 }
 
 // LiveMapDataSP 對應 CandyPilot cereal 內沿用並擴充的 sunnypilot `liveMapDataSP` 結構。
@@ -172,20 +233,35 @@ type LiveMapDataSP struct {
 	StopSignAheadValid    bool    `json:"stop_sign_ahead_valid"`
 	StopSignAheadDistance float32 `json:"stop_sign_ahead_distance"` // m
 
-	SpeedCameraAheadValid      bool       `json:"speed_camera_ahead_valid"`
-	SpeedCameraAheadDistance   float32    `json:"speed_camera_ahead_distance"`    // m
-	SpeedCameraAheadSpeedLimit float32    `json:"speed_camera_ahead_speed_limit"` // m/s
-	SpeedCameraAheadType       CameraType `json:"speed_camera_ahead_type"`
+	SpeedCameraAheadValid      bool    `json:"speed_camera_ahead_valid"`
+	SpeedCameraAheadDistance   float32 `json:"speed_camera_ahead_distance"`    // m
+	SpeedCameraAheadSpeedLimit float32 `json:"speed_camera_ahead_speed_limit"` // m/s
+	SpeedCameraAheadType       string  `json:"speed_camera_ahead_type"`        // 固定測速 / 區間測速 / 科技執法 / 測速照相
 
-	TrafficIncidentAheadValid    bool    `json:"traffic_incident_ahead_valid"`
-	TrafficIncidentAheadDistance float32 `json:"traffic_incident_ahead_distance"` // m
-	TrafficIncidentAheadType     string  `json:"traffic_incident_ahead_type"`
-	TrafficLiveSpeedMPS          float32 `json:"traffic_live_speed_mps"` // m/s
+	TrafficIncidentAheadValid       bool    `json:"traffic_incident_ahead_valid"`
+	TrafficIncidentAheadDistance    float32 `json:"traffic_incident_ahead_distance"` // m
+	TrafficIncidentAheadType        string  `json:"traffic_incident_ahead_type"`
+	TrafficIncidentAheadDescription string  `json:"traffic_incident_ahead_description"`
 
-	CurrentCurvature           float32   `json:"current_curvature"`            // 1/m
-	MaxUpcomingCurvature       float32   `json:"max_upcoming_curvature"`       // 1/m
-	UpcomingCurvatures         []float32 `json:"upcoming_curvatures"`          // 1/m
-	UpcomingCurvatureDistances []float32 `json:"upcoming_curvature_distances"` // m
+	// --- 獨立 CMS 路況看板（對應 liveMapDataSP.cmsAhead） ---
+	CMSValid    bool    `json:"cms_valid"`
+	CMSDistance float32 `json:"cms_distance"` // m
+	CMSType     string  `json:"cms_type"`     // 旅行時間 / 壅塞 / 事故 / 施工 / 停車 / 其他
+	CMSText     string  `json:"cms_text"`     // 依 Priority 排序之看板文字
+
+	// --- 獨立 VD 車流偵測（對應 liveMapDataSP.vdAhead；全系統統一讀 vdAhead.speedMps） ---
+	VDValid      bool    `json:"vd_valid"`
+	VDDistance   float32 `json:"vd_distance"`    // m
+	VDSpeedMPS   float32 `json:"vd_speed_mps"`   // m/s
+	VDOccupancy  float32 `json:"vd_occupancy"`   // %
+	VDRoadClosed bool    `json:"vd_road_closed"` // Speed == -1
+
+	// --- 曲率（最大曲率與距離採「後 10m ～ 前 100m」視窗） ---
+	CurrentCurvature             float32   `json:"current_curvature"`               // 1/m (at 0m)
+	MaxUpcomingCurvature         float32   `json:"max_upcoming_curvature"`          // 1/m (max |k| in [-10m, +100m])
+	MaxUpcomingCurvatureDistance float32   `json:"max_upcoming_curvature_distance"` // m (signed distance in [-10m, +100m])
+	UpcomingCurvatures           []float32 `json:"upcoming_curvatures"`             // 1/m
+	UpcomingCurvatureDistances   []float32 `json:"upcoming_curvature_distances"`    // m
 
 	// --- 道路重疊與內政部 DTM 地面高程觀測欄位 ---
 	MapMatchAmbiguous bool    `json:"map_match_ambiguous,omitempty"` // 上下重疊且尚未區分出層級

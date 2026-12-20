@@ -1,0 +1,118 @@
+# 獨立建置台灣 20m DTM 道路地面高程檔（tw_roads_ground.bin.gz）並自動回包更新至 maps-latest Release
+# Author: Candy
+name: Build Taiwan DTM Ground Elevation
+
+on:
+  workflow_dispatch:
+    inputs:
+      dtm_release_url:
+        description: "自託管 DTM 壓縮包 URL（留空則預設使用本 repo 的 dtm-base/tw_dtm_20m.tar.gz）"
+        required: false
+        default: ""
+  workflow_run:
+    workflows: ["Build Weekly OSM Regional Maps"]
+    types: [completed]
+
+permissions:
+  contents: write
+
+jobs:
+  build-tw-ground:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安裝 numpy 與 pyproj
+        run: pip install --no-cache-dir numpy pyproj
+
+      - name: 下載目前 maps-latest 的台灣圖資與 manifest.json
+        run: |
+          mkdir -p work/tiles release_assets
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/maps-latest/roads_asia_taiwan.tar.gz" \
+            -o work/roads_asia_taiwan.tar.gz
+          curl -fSL "https://github.com/${{ github.repository }}/releases/download/maps-latest/manifest.json" \
+            -o work/manifest.json
+          tar -xzf work/roads_asia_taiwan.tar.gz -C work/tiles
+          ls -lh work/tiles/tw_roads.bin.gz
+
+      - name: 快取 DTM（tw-dtm-20m-2026-v2）
+        uses: actions/cache@v4
+        with:
+          path: dtm_cache
+          key: tw-dtm-20m-2026-v2
+
+      - name: 建置 tw_roads_ground.bin.gz（內政部 20m DTM 地面高程）
+        env:
+          DTM_RELEASE_URL: ${{ github.event.inputs.dtm_release_url || format('https://github.com/{0}/releases/download/dtm-base/tw_dtm_20m.tar.gz', github.repository) }}
+        run: |
+          python3 scripts/build_tw_ground.py \
+            --roads work/tiles/tw_roads.bin.gz \
+            --download \
+            --cache dtm_cache \
+            --out work/tiles/tw_roads_ground.bin.gz
+          ls -lh work/tiles/tw_roads_ground.bin.gz
+
+      - name: 重新打包 roads_asia_taiwan.tar.gz 並更新 manifest.json
+        run: |
+          python3 - << 'EOF'
+          import datetime, glob, hashlib, json, os, shutil, tarfile
+          from pathlib import Path
+
+          out_tar = Path("release_assets/roads_asia_taiwan.tar.gz")
+          with tarfile.open(out_tar, "w:gz") as tar:
+            for f in sorted(glob.glob("work/tiles/*.gz")):
+              tar.add(f, arcname=os.path.basename(f))
+
+          shutil.copy2("work/tiles/tw_roads_ground.bin.gz", "release_assets/tw_roads_ground.bin.gz")
+
+          h = hashlib.sha256()
+          with out_tar.open("rb") as fp:
+            for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+              h.update(chunk)
+          sha = h.hexdigest()
+          size = out_tar.stat().st_size
+
+          now_utc = datetime.datetime.now(datetime.timezone.utc)
+          version = now_utc.strftime("%Y%m%d")
+          manifest = json.loads(Path("work/manifest.json").read_text(encoding="utf-8"))
+          manifest["generated_at"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          updated = False
+          for item in manifest.get("artifacts", []):
+            if item.get("region_id") == "asia/taiwan" or item.get("filename") == "roads_asia_taiwan.tar.gz":
+              item["sha256"] = sha
+              item["size_bytes"] = size
+              item["version"] = version
+              updated = True
+              break
+          if not updated:
+            manifest.setdefault("artifacts", []).append({
+              "region_id": "asia/taiwan",
+              "filename": "roads_asia_taiwan.tar.gz",
+              "download_url": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/maps-latest/roads_asia_taiwan.tar.gz",
+              "sha256": sha,
+              "size_bytes": size,
+              "version": version,
+            })
+
+          Path("release_assets/manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+          )
+          print(f"已更新 roads_asia_taiwan.tar.gz ({size} B, sha256={sha[:12]}...)")
+          EOF
+
+      - name: 更新發佈至 GitHub Releases (maps-latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: maps-latest
+          make_latest: false
+          files: |
+            release_assets/roads_asia_taiwan.tar.gz
+            release_assets/tw_roads_ground.bin.gz
+            release_assets/manifest.json

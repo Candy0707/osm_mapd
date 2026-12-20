@@ -227,13 +227,14 @@ func main() {
 			}
 		}
 
-		var activeIncidents []types.TrafficIncident
+		var trafficSnap types.TrafficSnapshot
 		if trafficMgr != nil {
-			activeIncidents = trafficMgr.Snapshot()
+			trafficSnap = trafficMgr.SnapshotBundle()
 		}
+		liveCount := len(trafficSnap.Incidents) + len(trafficSnap.CMS) + len(trafficSnap.VD)
 
-		// 即時執行道路匹配與前方 1200m 路網展開，並立即回傳 liveMapDataSP（最低延遲）
-		out := engine.Evaluate(gps, activeIncidents)
+		// 即時執行道路匹配與前方 1200m 路網展開（含獨立 CMS / VD），並立即回傳 liveMapDataSP（最低延遲）
+		out := engine.EvaluateWithTraffic(gps, trafficSnap)
 		if err := bus.PublishLiveMapDataSP(out); err != nil {
 			log.Printf("[osm_mapd] 發佈 liveMapDataSP 失敗: %v", err)
 		}
@@ -248,16 +249,16 @@ func main() {
 		// B. 每 50 幀（約 5 秒）：熱讀 Params 側向加速度設定並寫入狀態供 CandyPilot UI 顯示
 		if frame%statusEveryFrames == 0 {
 			engine.SetTargetLatAccel(params.GetFloat("OsmMapdTargetLatAccel", targetLatAccel))
-			writeStatus(out, len(activeIncidents))
+			writeStatus(out, liveCount)
 		}
 
-		// C. 每 200 幀（約 20 秒）：輪詢 1 個免金鑰即時路況來源（6 來源完整輪詢週期約 120 秒）
+		// C. 每 200 幀（約 20 秒）：輪詢 1 個免金鑰即時路況來源（5 來源完整輪詢週期約 100 秒）
 		if trafficMgr != nil && frame%trafficEveryFrames == 10 {
 			trafficMgr.Step(ctx)
 		}
 
 		// D. 依幀距執行離線圖資／測速包同步（尚無圖資每 600 幀重試，有圖資後每 216000 幀檢查更新）
-		maybeSyncUpdate(out, len(activeIncidents))
+		maybeSyncUpdate(out, liveCount)
 	}
 }
 

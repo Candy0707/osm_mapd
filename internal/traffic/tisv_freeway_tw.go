@@ -1,5 +1,5 @@
 // Package traffic — 交通部高速公路局 1968 TISV 雲端開放資料（免金鑰 XML / XML.gz）。
-// 涵蓋全台國道 LiveEvents.xml、1min_incident_data_1968.xml 與 News.xml（略過無座標純文字公告）。
+// 涵蓋全台國道 LiveEvents.xml 與 1min_incident_data_1968.xml（已移除無座標的 News.xml）。
 // Author: Candy
 package traffic
 
@@ -22,9 +22,6 @@ const DefaultTISVIncidentURL = "https://tisvcloud.freeway.gov.tw/history/motc20/
 
 // DefaultTISV1MinIncidentURL 高公局 1 分鐘國道即時事件資料（1min_incident_data_1968.xml）。
 const DefaultTISV1MinIncidentURL = "https://tisvcloud.freeway.gov.tw/history/1min_incident_data_1968.xml"
-
-// DefaultTISVNewsURL 高公局即時新聞與封閉預告（News.xml）。
-const DefaultTISVNewsURL = "https://tisvcloud.freeway.gov.tw/history/motc20/News.xml"
 
 // TISVFreewayTaiwanProvider 實作高公局 1968 TISV LiveEvents.xml 解析。
 type TISVFreewayTaiwanProvider struct {
@@ -187,6 +184,7 @@ func (p *TISVFreewayTaiwanProvider) Fetch(ctx context.Context, client *http.Clie
 }
 
 // TISV1MinIncidentProvider 實作高公局 1min_incident_data_1968.xml 解析。
+// 支援經緯度定位，以及無經緯度時以 freewayId / expresswayId + directionId + inc_location 進行道路比對。
 type TISV1MinIncidentProvider struct {
 	Endpoint string
 }
@@ -208,22 +206,63 @@ type tisv1MinIncidentDoc struct {
 			IncName      string `xml:"inc_name,attr"`
 			IncLocation  string `xml:"inc_location,attr"`
 			FreewayID    string `xml:"freewayId,attr"`
+			ExpresswayID string `xml:"expresswayId,attr"`
+			DirectionID  string `xml:"directionId,attr"`
 			FromMilepost string `xml:"from_milepost,attr"`
+			ToMilepost   string `xml:"to_milepost,attr"`
 			Longitude    string `xml:"longitude,attr"`
 			Latitude     string `xml:"latitude,attr"`
 		} `xml:"incident"`
 	} `xml:"onemin_incident_data>incident_data"`
 }
 
-func formatFreewayName(freewayID string) string {
-	id := strings.TrimSpace(freewayID)
-	if id == "" || id == "0" {
-		return ""
+// format1968RoadName 依高公局 1min_incident_data_1968.xml 規格轉換國道與快速公路名稱。
+// freewayId: 0=非國道, 1~10=國道1~10號, N1H=國1高架, N3K=港西聯外道路, N3A=國三甲, N3N=南港聯絡道
+// expresswayId: 0=非快速道路, 62~88=台62~88線快速公路
+func format1968RoadName(freewayID, expresswayID string) string {
+	fw := strings.ToUpper(strings.TrimSpace(freewayID))
+	switch fw {
+	case "", "0":
+	case "N1H":
+		return "國道1號高架"
+	case "N3K":
+		return "港西聯外道路"
+	case "N3A":
+		return "國道3號甲"
+	case "N3N":
+		return "南港聯絡道"
+	default:
+		return "國道" + fw + "號"
 	}
-	return "國道" + id + "號"
+
+	exp := strings.TrimSpace(expresswayID)
+	if exp != "" && exp != "0" {
+		return "台" + exp + "線"
+	}
+	return ""
 }
 
-// Fetch 下載 1min_incident_data_1968.xml，略過無經緯度的項目並轉換為 TrafficIncident。
+// format1968Direction 將 directionId 轉為方向文字（1=東, 2=西, 3=南, 4=北, 5=橫向國道, 6=縱向國道）。
+func format1968Direction(dirID int) string {
+	switch dirID {
+	case 1:
+		return "東向"
+	case 2:
+		return "西向"
+	case 3:
+		return "南向"
+	case 4:
+		return "北向"
+	case 5:
+		return "橫向"
+	case 6:
+		return "縱向"
+	default:
+		return ""
+	}
+}
+
+// Fetch 下載 1min_incident_data_1968.xml；保留具經緯度或具明確國道/快速公路編號之事件。
 func (p *TISV1MinIncidentProvider) Fetch(ctx context.Context, client *http.Client) ([]types.TrafficIncident, error) {
 	rc, err := openXMLReader(ctx, client, p.Endpoint)
 	if err != nil {
@@ -244,7 +283,23 @@ func (p *TISV1MinIncidentProvider) Fetch(ctx context.Context, client *http.Clien
 		for j, inc := range group.Incidents {
 			lat, errLat := strconv.ParseFloat(strings.TrimSpace(inc.Latitude), 64)
 			lon, errLon := strconv.ParseFloat(strings.TrimSpace(inc.Longitude), 64)
-			if errLat != nil || errLon != nil || !isValidTaiwanCoord(lat, lon) {
+			hasCoord := errLat == nil && errLon == nil && isValidTaiwanCoord(lat, lon)
+			if !hasCoord {
+				lat, lon = 0, 0
+			}
+
+			fw := strings.ToUpper(strings.TrimSpace(inc.FreewayID))
+			if fw == "0" {
+				fw = ""
+			}
+			exp := strings.TrimSpace(inc.ExpresswayID)
+			if exp == "0" {
+				exp = ""
+			}
+			dirID, _ := strconv.Atoi(strings.TrimSpace(inc.DirectionID))
+
+			// 既無經緯度也無國道/快速公路編號，無法定位則略過
+			if !hasCoord && fw == "" && exp == "" {
 				continue
 			}
 
@@ -263,7 +318,13 @@ func (p *TISV1MinIncidentProvider) Fetch(ctx context.Context, client *http.Clien
 				cat = "國道事件"
 			}
 
-			roadName := formatFreewayName(inc.FreewayID)
+			roadBase := format1968RoadName(fw, exp)
+			dirText := format1968Direction(dirID)
+			roadName := roadBase
+			if roadName != "" && dirText != "" {
+				roadName = roadName + " " + dirText
+			}
+
 			desc := strings.TrimSpace(inc.IncLocation)
 			if desc == "" {
 				if mp, err := strconv.ParseFloat(strings.TrimSpace(inc.FromMilepost), 64); err == nil && mp > 0 {
@@ -274,100 +335,20 @@ func (p *TISV1MinIncidentProvider) Fetch(ctx context.Context, client *http.Clien
 			}
 
 			out = append(out, types.TrafficIncident{
-				ID:          id,
-				Source:      "tw_freeway_1968_1min",
-				Category:    cat,
-				RoadName:    roadName,
-				Description: strings.TrimSpace(desc),
-				Lat:         lat,
-				Lon:         lon,
-				UpdatedAt:   now,
-				ExpiresAt:   expires,
+				ID:           id,
+				Source:       "tw_freeway_1968_1min",
+				Category:     cat,
+				RoadName:     roadName,
+				Description:  strings.TrimSpace(desc),
+				FreewayID:    fw,
+				ExpresswayID: exp,
+				DirectionID:  dirID,
+				Lat:          lat,
+				Lon:          lon,
+				UpdatedAt:    now,
+				ExpiresAt:    expires,
 			})
 		}
-	}
-	return out, nil
-}
-
-// TISVNewsProvider 實作高公局 News.xml 解析（自動略過無經緯度的純文字公告）。
-type TISVNewsProvider struct {
-	Endpoint string
-}
-
-// NewTISVNewsProvider 建立預設的高公局 News.xml 來源。
-func NewTISVNewsProvider() *TISVNewsProvider {
-	return &TISVNewsProvider{Endpoint: DefaultTISVNewsURL}
-}
-
-func (p *TISVNewsProvider) Name() string {
-	return "tw_freeway_news"
-}
-
-type tisvNewsList struct {
-	Newses []struct {
-		NewsID      string  `xml:"NewsID"`
-		Title       string  `xml:"Title"`
-		Description string  `xml:"Description"`
-		Positions   string  `xml:"Positions"`
-		PositionLat float64 `xml:"PositionLat"`
-		PositionLon float64 `xml:"PositionLon"`
-	} `xml:"Newses>News"`
-}
-
-// Fetch 下載 News.xml，僅保留具合法經緯度的公告並略過純文字公告。
-func (p *TISVNewsProvider) Fetch(ctx context.Context, client *http.Client) ([]types.TrafficIncident, error) {
-	rc, err := openXMLReader(ctx, client, p.Endpoint)
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
-
-	var doc tisvNewsList
-	if err := xml.NewDecoder(rc).Decode(&doc); err != nil {
-		return nil, err
-	}
-
-	now := time.Now()
-	expires := now.Add(15 * time.Minute)
-	out := make([]types.TrafficIncident, 0)
-
-	for i, item := range doc.Newses {
-		lat, lon := item.PositionLat, item.PositionLon
-		if !isValidTaiwanCoord(lat, lon) {
-			var ok bool
-			lat, lon, ok = parseWKTFirstPoint(item.Positions)
-			if !ok || !isValidTaiwanCoord(lat, lon) {
-				// 略過無經緯度的純文字公告
-				continue
-			}
-		}
-
-		id := strings.TrimSpace(item.NewsID)
-		if id == "" {
-			id = fmt.Sprintf("1968-news-%d", i)
-		} else {
-			id = "1968-news-" + id
-		}
-
-		title := strings.TrimSpace(item.Title)
-		if title == "" {
-			title = "國道公告"
-		}
-		desc := strings.TrimSpace(item.Description)
-		if desc == "" {
-			desc = title
-		}
-
-		out = append(out, types.TrafficIncident{
-			ID:          id,
-			Source:      "tw_freeway_news",
-			Category:    title,
-			Description: desc,
-			Lat:         lat,
-			Lon:         lon,
-			UpdatedAt:   now,
-			ExpiresAt:   expires,
-		})
 	}
 	return out, nil
 }

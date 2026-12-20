@@ -3,7 +3,7 @@
 - **作者 / 署名**：Candy
 - **掛載路徑**：`openpilot/sunnypilot/osm_mapd/`
 - **訂閱訊息**：`gpsLocationIns`（`@0..@18` 完整慣導融合結構）
-- **發佈訊息**：`liveMapDataSP`（巢狀 Cap'n Proto 結構 `@0..@12`）
+- **發佈訊息**：`liveMapDataSP`（巢狀 Cap'n Proto 結構 `@0..@14`）
 
 ---
 
@@ -67,7 +67,7 @@ struct GpsLocationIns {
 `osm_mapd_launcher.py` 透過 `assign_if_exists` 寫入 `cereal/custom.capnp` 的巢狀 `LiveMapDataSP` 欄位：
 
 - 頂層欄位：`speedLimitValid @0`、`speedLimit @1`、`speedLimitAheadValid @2`、`speedLimitAhead @3`、`speedLimitAheadDistance @4`、`roadName @5`、`ref @6`
-- 子結構：`turnSpeed @7`、`trafficLightAhead @8`、`stopSignAhead @9`、`speedCameraAhead @10`、`trafficIncidentAhead @11`、`curvature @12`
+- 子結構：`turnSpeed @7`、`trafficLightAhead @8`、`stopSignAhead @9`、`speedCameraAhead @10`（`speedCameraAheadType` 為 `Text`）、`trafficIncidentAhead @11`（移除 `trafficLiveSpeedMps`）、`curvature @12`（新增 `maxUpcomingCurvatureDistance`，最大曲率視窗為後 10m～前 100m）、`cmsAhead @13`（獨立 CMS 看板）、`vdAhead @14`（獨立 VD 車流，全系統統一讀 `vdAhead.speedMps`）
 
 確認 `cereal/services.py` 中已註冊 `"gpsLocationIns"` 與 `"liveMapDataSP"`。
 
