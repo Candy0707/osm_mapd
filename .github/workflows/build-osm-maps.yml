@@ -1,4 +1,5 @@
 # 每週自動建置全球分區 OSM 離線圖資並發佈至 GitHub Releases (maps-latest)
+# 台灣 20m DTM 地面高程（tw_roads_ground.bin.gz）由獨立 workflow build-tw-ground.yml 接續建置
 # Author: Candy
 name: Build Weekly OSM Regional Maps
 
@@ -46,6 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
@@ -57,7 +59,8 @@ jobs:
       - name: 下載 Geofabrik PBF (${{ matrix.id }})
         run: |
           mkdir -p build_pbf dist_roads
-          curl -fSL "${{ matrix.pbf_url }}" -o build_pbf/region.osm.pbf
+          curl -fSL --retry 5 --retry-delay 10 --retry-all-errors --connect-timeout 30 \
+            "${{ matrix.pbf_url }}" -o build_pbf/region.osm.pbf
       - name: 提取道路特徵與 0.25° 網格切片
         run: |
           python3 scripts/build_osm_tiles.py \
@@ -65,6 +68,20 @@ jobs:
             --region "${{ matrix.id }}" \
             --unit "${{ matrix.unit }}" \
             --out-dir dist_roads
+      - name: 台灣：建置 TWRD 單檔（tw_roads.bin.gz）並併入封包
+        if: matrix.id == 'asia/taiwan'
+        run: |
+          python3 scripts/build_tw_roads.py --pbf build_pbf/region.osm.pbf --out dist_roads/tiles
+          ls -lh dist_roads/tiles/tw_roads.bin.gz
+          python3 - << 'EOF'
+          import glob, os, tarfile
+          tars = glob.glob("dist_roads/roads_*.tar.gz")
+          assert len(tars) == 1, tars
+          with tarfile.open(tars[0], "w:gz") as tar:
+            for f in sorted(glob.glob("dist_roads/tiles/*.gz")):
+              tar.add(f, arcname=os.path.basename(f))
+          print("打包", tars[0], os.path.getsize(tars[0]))
+          EOF
       - name: 上傳暫存產物供合併發佈
         uses: actions/upload-artifact@v4
         with:
@@ -73,15 +90,19 @@ jobs:
 
   publish-release:
     needs: build-region
+    if: always() && (needs.build-region.result == 'success' || needs.build-region.result == 'failure')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 下載所有分區壓縮包
+      - name: 下載所有成功建置的分區壓縮包
         uses: actions/download-artifact@v4
         with:
           pattern: roads-*
           merge-multiple: true
           path: release_assets
+      - name: 確認至少有一個分區產物
+        run: |
+          ls -lh release_assets/roads_*.tar.gz
       - name: 產生 manifest.json 與 SHA256
         run: |
           python3 scripts/generate_manifest.py \
