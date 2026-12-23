@@ -65,7 +65,7 @@ func (e *Engine) EvaluateWithTraffic(gps types.GPSLocationIns, snap types.Traffi
 	}
 
 	// 2. 沿著匹配道路與相連的後續路段往前方展開至 lookaheadDistM (1200m)，並向後追溯 20m 供後 10m 曲率計算
-	backSamples := e.traceBackwardPath(match, tiles, 45.0)
+	backSamples := e.traceBackwardPath(match, tiles, curvBackTraceM)
 	samples := e.traceUpcomingPath(match, tiles, &out)
 
 	// 3. 計算道路幾何與曲率陣列 roadPath（-10..200m 每 10m 一格共 22 格，車體座標系）
@@ -426,20 +426,35 @@ func findNextConnectedWay(
 // 最大曲率視窗放寬為「後 10m ～ 前 100m」（[-10m, +100m]），並同步輸出最大曲率值與對應距離。
 const (
 	curvResampleM     = 1.0
-	curvChordM        = 20.0 // 台灣 1,467 個真實彎道 + 161 段國道直路實測黃金弦長（±20m）
+	curvChordMinM     = 20.0 // 低速半弦長下限（±20m）
+	curvChordMaxM     = 40.0 // 高速半弦長上限（±40m）
+	curvChordTimeSec  = 1.0  // 動態半弦長係數：clamp(speed * 1.0, 20, 40)
+	curvBackTraceM    = 65.0 // 後方追溯距離：10m(-10m格) + 10m(平滑半寬) + 40m(最大半弦長) + 5m(緩衝)
 	curvSmoothHalfM   = 10   // 移動平均半寬（總視窗 21 個 1m 樣本 = ±10m，消除相位跳動與單點折角）
 	roadPathStartM    = -10.0
 	roadPathStepM     = 10.0
 	roadPathNumPoints = 22 // -10m, 0m, 10m, ..., 200m
 )
 
+// dynamicChordM 依車速計算動態半弦長：clamp(speed * 1.0, 20, 40) m。
+func dynamicChordM(speedMPS float64) float64 {
+	c := speedMPS * curvChordTimeSec
+	if c < curvChordMinM {
+		return curvChordMinM
+	}
+	if c > curvChordMaxM {
+		return curvChordMaxM
+	}
+	return c
+}
+
 type curvPoint struct {
 	distM float64
 	k     float64
 }
 
-// resampledCurvature 合併後方與前方路徑點，每 curvResampleM 公尺線性內插，並以前後各 curvChordM 公尺計算有號 Menger 曲率。
-func resampledCurvature(backSamples, fwdSamples []pathSample) []curvPoint {
+// resampledCurvature 合併後方與前方路徑點，每 curvResampleM 公尺線性內插，並以前後各 chordM 公尺計算有號 Menger 曲率。
+func resampledCurvature(backSamples, fwdSamples []pathSample, chordM float64) []curvPoint {
 	merged := make([]pathSample, 0, len(backSamples)+len(fwdSamples))
 	merged = append(merged, backSamples...)
 	merged = append(merged, fwdSamples...)
@@ -448,8 +463,8 @@ func resampledCurvature(backSamples, fwdSamples []pathSample) []curvPoint {
 	}
 
 	minDist := merged[0].distM
-	if minDist < -45.0 {
-		minDist = -45.0
+	if minDist < -curvBackTraceM {
+		minDist = -curvBackTraceM
 	}
 	maxDist := merged[len(merged)-1].distM
 	if maxDist > 550.0 {
@@ -485,7 +500,10 @@ func resampledCurvature(backSamples, fwdSamples []pathSample) []curvPoint {
 		lon[i] = a.lon + (b.lon-a.lon)*t
 	}
 
-	h := int(curvChordM / curvResampleM)
+	h := int(math.Round(chordM / curvResampleM))
+	if h < 1 {
+		h = int(curvChordMinM / curvResampleM)
+	}
 	rawK := make([]float64, n)
 	for i := h; i < n-h; i++ {
 		rawK[i] = float64(geo.SignedMengerCurvature(lat[i-h], lon[i-h], lat[i], lon[i], lat[i+h], lon[i+h]))
@@ -561,7 +579,8 @@ func (e *Engine) computeRoadPath(backSamples, fwdSamples []pathSample, speedMPS 
 	if len(fwdSamples) < 2 {
 		return
 	}
-	cps := resampledCurvature(backSamples, fwdSamples)
+	chordM := dynamicChordM(float64(speedMPS))
+	cps := resampledCurvature(backSamples, fwdSamples, chordM)
 
 	v := float64(speedMPS)
 	if v < 0.5 {
