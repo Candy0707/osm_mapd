@@ -68,7 +68,7 @@ func (e *Engine) EvaluateWithTraffic(gps types.GPSLocationIns, snap types.Traffi
 	backSamples := e.traceBackwardPath(match, tiles, 20.0)
 	samples := e.traceUpcomingPath(match, tiles, &out)
 
-	// 3. 計算前方道路幾何與曲率陣列 roadPath（0..200m 每 10m 一格共 21 格，車體座標系）
+	// 3. 計算道路幾何與曲率陣列 roadPath（-10..200m 每 10m 一格共 22 格，車體座標系）
 	e.computeRoadPath(backSamples, samples, gps.Speed, &out)
 
 	// 4. 檢查前方紅綠燈與停止牌（比對節點 ID 與線段投影鄰近座標）
@@ -427,8 +427,9 @@ func findNextConnectedWay(
 const (
 	curvResampleM     = 1.0
 	curvChordM        = 10.0
+	roadPathStartM    = -10.0
 	roadPathStepM     = 10.0
-	roadPathNumPoints = 21 // 0m, 10m, ..., 200m
+	roadPathNumPoints = 22 // -10m, 0m, 10m, ..., 200m
 )
 
 type curvPoint struct {
@@ -536,7 +537,7 @@ func interpLatLonAt(samples []pathSample, d float64) (float64, float64, bool) {
 	return samples[n-1].lat, samples[n-1].lon, true
 }
 
-// computeRoadPath 計算前方 0..200m 每 10m 一格（共 21 格）之車體座標系道路幾何與曲率陣列：
+// computeRoadPath 計算 -10..200m 每 10m 一格（共 22 格）之車體座標系道路幾何與曲率陣列：
 //   - x: 車體縱向位置 (m，車頭為正)
 //   - y: 車體橫向位置 (m，左正右負，與 modelV2.position 同座標系)
 //   - c: 有號曲率 (1/m，左正右負；c[0] 即當前曲率)
@@ -557,6 +558,11 @@ func (e *Engine) computeRoadPath(backSamples, fwdSamples []pathSample, speedMPS 
 		}
 	}
 
+	// 合併後方追溯點與前方展開點，使 s = -10m 可直接內插並維持索引與 [-10, 0, 10, ..., 200] 嚴格對齊
+	merged := make([]pathSample, 0, len(backSamples)+len(fwdSamples))
+	merged = append(merged, backSamples...)
+	merged = append(merged, fwdSamples...)
+
 	originLat := fwdSamples[0].lat
 	originLon := fwdSamples[0].lon
 	headRad := fwdSamples[0].bearing * math.Pi / 180.0
@@ -571,10 +577,15 @@ func (e *Engine) computeRoadPath(backSamples, fwdSamples []pathSample, speedMPS 
 	ts := make([]float32, 0, roadPathNumPoints)
 
 	for i := 0; i < roadPathNumPoints; i++ {
-		s := float64(i) * roadPathStepM
-		lat, lon, ok := interpLatLonAt(fwdSamples, s)
+		s := roadPathStartM + float64(i)*roadPathStepM
+		lat, lon, ok := interpLatLonAt(merged, s)
 		if !ok {
-			break
+			if s < 0 {
+				// 後方追溯不足 10m 時夾限至最早點，確保索引 0 仍固定對應 -10m、索引 1 對應 0m
+				lat, lon = merged[0].lat, merged[0].lon
+			} else {
+				break
+			}
 		}
 		northM := (lat - originLat) * metersPerDeg
 		eastM := (lon - originLon) * metersPerDeg * cosLat
