@@ -201,6 +201,16 @@ type TrafficSnapshot struct {
 	VD        []VDReading
 }
 
+// RoadPath 對應 liveMapDataSP.roadPath 結構（沿前方道路每 10m 一格，0..200m 共 21 格，車體座標系）。
+// x=車體縱向位置(m, +前), y=車體橫向位置(m, +左/-右, 同 modelV2), c=有號曲率(1/m, +左/-右), t=預估到達時間(s)。
+type RoadPath struct {
+	Valid bool      `json:"valid"`
+	X     []float32 `json:"x"`
+	Y     []float32 `json:"y"`
+	C     []float32 `json:"c"`
+	T     []float32 `json:"t"`
+}
+
 // LiveMapDataSP 對應 CandyPilot cereal 內沿用並擴充的 sunnypilot `liveMapDataSP` 結構。
 type LiveMapDataSP struct {
 	// --- 上游 sunnypilot 標準欄位 ---
@@ -209,11 +219,6 @@ type LiveMapDataSP struct {
 	SpeedLimitAheadValid    bool    `json:"speed_limit_ahead_valid"`
 	SpeedLimitAhead         float32 `json:"speed_limit_ahead"`          // m/s
 	SpeedLimitAheadDistance float32 `json:"speed_limit_ahead_distance"` // m
-
-	TurnSpeedLimitValid       bool    `json:"turn_speed_limit_valid"`
-	TurnSpeedLimit            float32 `json:"turn_speed_limit"`              // m/s
-	TurnSpeedLimitEndDistance float32 `json:"turn_speed_limit_end_distance"` // m
-	TurnSpeedLimitSign        int8    `json:"turn_speed_limit_sign"`         // +1 左彎, -1 右彎, 0 直線
 
 	LastGPSLatitude           float64 `json:"last_gps_latitude"`
 	LastGPSLongitude          float64 `json:"last_gps_longitude"`
@@ -256,12 +261,8 @@ type LiveMapDataSP struct {
 	VDOccupancy  float32 `json:"vd_occupancy"`   // %
 	VDRoadClosed bool    `json:"vd_road_closed"` // Speed == -1
 
-	// --- 曲率（最大曲率與距離採「後 10m ～ 前 100m」視窗） ---
-	CurrentCurvature             float32   `json:"current_curvature"`               // 1/m (at 0m)
-	MaxUpcomingCurvature         float32   `json:"max_upcoming_curvature"`          // 1/m (max |k| in [-10m, +100m])
-	MaxUpcomingCurvatureDistance float32   `json:"max_upcoming_curvature_distance"` // m (signed distance in [-10m, +100m])
-	UpcomingCurvatures           []float32 `json:"upcoming_curvatures"`             // 1/m
-	UpcomingCurvatureDistances   []float32 `json:"upcoming_curvature_distances"`    // m
+	// --- 前方道路幾何與曲率陣列（對應 liveMapDataSP.roadPath，每 10m 一格共 21 格：0..200m） ---
+	RoadPath RoadPath `json:"road_path"`
 
 	// --- 道路重疊與內政部 DTM 地面高程觀測欄位 ---
 	MapMatchAmbiguous bool    `json:"map_match_ambiguous,omitempty"` // 上下重疊且尚未區分出層級

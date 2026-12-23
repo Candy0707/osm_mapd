@@ -188,14 +188,14 @@ func TestTwrdStackedAndContinuity(t *testing.T) {
 	src := NewSourceFromFile(buildSyntheticFile(t, false), "")
 	la, lo := ll(100, 1)
 	src.StepPreload(la, lo)
-	e := matcher.NewEngine(src, 2.0)
+	e := matcher.NewEngine(src)
 	out := eval(e, 100, 1, 90, 12)
 	if !out.MapMatchAmbiguous || out.StackedRoads == 0 {
 		t.Fatalf("無高程且剛啟動於重疊處應為 ambiguous：%+v", out)
 	}
 
 	// 從民生路轉進中山路（與民生路共用節點相連）→ 可信且不為 ambiguous，並偵測側車道
-	e2 := matcher.NewEngine(NewSourceFromFile(buildSyntheticFile(t, false), ""), 2.0)
+	e2 := matcher.NewEngine(NewSourceFromFile(buildSyntheticFile(t, false), ""))
 	eval(e2, 400, -150, 0, 10)
 	out = eval(e2, 400, -60, 0, 10)
 	if out.RoadName != "民生路" || out.MapMatchAmbiguous {
@@ -219,7 +219,7 @@ func TestTwrdImmediateHeightAndRampResolve(t *testing.T) {
 		above float64
 		want  string
 	}{{7.0, "市民高架道路"}, {0.3, "中山路"}} {
-		e := matcher.NewEngine(NewSourceFromFile(buildSyntheticFile(t, true), ""), 2.0)
+		e := matcher.NewEngine(NewSourceFromFile(buildSyntheticFile(t, true), ""))
 		la, lo := ll(100, 1)
 		out := e.Evaluate(types.GPSLocationIns{
 			Latitude:         la,
@@ -242,7 +242,7 @@ func TestTwrdImmediateHeightAndRampResolve(t *testing.T) {
 		gradePct float32
 		want     string
 	}{{5.5, 3.5, "市民高架道路"}, {-5.5, -3.5, "中山路"}} {
-		e := matcher.NewEngine(NewSourceFromFile(buildSyntheticFile(t, false), ""), 2.0)
+		e := matcher.NewEngine(NewSourceFromFile(buildSyntheticFile(t, false), ""))
 		la, lo := ll(100, 1)
 		out := e.Evaluate(types.GPSLocationIns{
 			Latitude:     la,

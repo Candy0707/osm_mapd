@@ -60,22 +60,15 @@ type Engine struct {
 	lastMatchAt       time.Time // 上一次有效匹配時間（逾 10 秒無定位重置連續性信任）
 	height            heightState
 	HeightResolved    bool // 本幀是否靠內政部 DTM / 慣導高度資訊解除重疊歧義
-	targetLatAccel    float64
 	lookaheadDistM    float64
-	curvatureStepDist float64
 	camBind           map[string]camBinding // 測速照相吸附道路快取
 }
 
 // NewEngine 建立道路匹配引擎。
-func NewEngine(loader Source, targetLatAccel float64) *Engine {
-	if targetLatAccel <= 0 {
-		targetLatAccel = 2.0
-	}
+func NewEngine(loader Source) *Engine {
 	return &Engine{
-		loader:            loader,
-		targetLatAccel:    targetLatAccel,
-		lookaheadDistM:    1200.0,
-		curvatureStepDist: 25.0,
+		loader:         loader,
+		lookaheadDistM: 1200.0,
 	}
 }
 
@@ -83,13 +76,6 @@ func NewEngine(loader Source, targetLatAccel float64) *Engine {
 func (e *Engine) SetSource(src Source) {
 	e.loader = src
 	e.camBind = nil
-}
-
-// SetTargetLatAccel 動態更新過彎建議車速的目標側向加速度（支援 Params 熱更新）。
-func (e *Engine) SetTargetLatAccel(a float64) {
-	if a > 0.5 && a < 5.0 {
-		e.targetLatAccel = a
-	}
 }
 
 // Match 依據當前 gpsLocationIns 在周遭圖磚中找出最可能的道路與行進方向。

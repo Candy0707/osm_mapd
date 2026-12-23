@@ -31,7 +31,7 @@ type Expectation struct {
 	MinStopSignHits     int      `json:"min_stop_sign_hits"`
 	MinSpeedCameraHits  int      `json:"min_speed_camera_hits"`
 	MinNextSpeedLimits  int      `json:"min_next_speed_limits"`
-	MinTurnSpeedEvents  int      `json:"min_turn_speed_events"`
+	MinCurvatureEvents  int      `json:"min_curvature_events"`
 }
 
 func main() {
@@ -40,7 +40,6 @@ func main() {
 	trackPath := flag.String("track", "./testdata/sample_track_kaohsiung.csv", "GPS 軌跡檔案（支援 .csv / .gpx / .json）")
 	expectPath := flag.String("expect", "", "選填：自動化斷言預期結果 JSON 檔")
 	outJSON := flag.String("out", "", "選填：將逐幀輸出存成 JSON 報告")
-	latAccel := flag.Float64("lat-accel", 2.0, "彎道建議車速目標側向加速度 (m/s^2)")
 	flag.Parse()
 
 	camDir := *camerasDir
@@ -59,7 +58,7 @@ func main() {
 	}
 
 	loader := tile.NewLoader(*tilesDir, camDir, 9)
-	engine := matcher.NewEngine(loader, *latAccel)
+	engine := matcher.NewEngine(loader)
 
 	results := make([]types.LiveMapDataSP, 0, len(points))
 	seenRoads := make(map[string]bool)
@@ -89,7 +88,19 @@ func main() {
 		if res.SpeedLimitAheadValid {
 			nextLimitHits++
 		}
-		if res.TurnSpeedLimitValid {
+		maxK := float32(0)
+		maxKX := float32(0)
+		if res.RoadPath.Valid {
+			for idx, kv := range res.RoadPath.C {
+				if math.Abs(float64(kv)) > math.Abs(float64(maxK)) {
+					maxK = kv
+					if idx < len(res.RoadPath.X) {
+						maxKX = res.RoadPath.X[idx]
+					}
+				}
+			}
+		}
+		if math.Abs(float64(maxK)) > 0.0025 {
 			turnHits++
 		}
 
@@ -98,8 +109,8 @@ func main() {
 			nextStr = fmt.Sprintf("%.0f@%.0fm", res.SpeedLimitAhead*3.6, res.SpeedLimitAheadDistance)
 		}
 		turnStr := "-"
-		if res.TurnSpeedLimitValid {
-			turnStr = fmt.Sprintf("%.0f(k=%.3f)", res.TurnSpeedLimit*3.6, res.MaxUpcomingCurvature)
+		if math.Abs(float64(maxK)) > 0.0025 {
+			turnStr = fmt.Sprintf("k=%.4f@%.0fm", maxK, maxKX)
 		}
 		tlStr := "-"
 		if res.TrafficLightAheadValid {
@@ -159,8 +170,8 @@ func verifyExpectation(path string, seenRoads map[string]bool, tl, stop, cam, ne
 	if nextLim < exp.MinNextSpeedLimits {
 		return fmt.Errorf("下一個速限命中次數不足: got=%d want>=%d", nextLim, exp.MinNextSpeedLimits)
 	}
-	if turn < exp.MinTurnSpeedEvents {
-		return fmt.Errorf("彎道減速事件不足: got=%d want>=%d", turn, exp.MinTurnSpeedEvents)
+	if turn < exp.MinCurvatureEvents {
+		return fmt.Errorf("顯著曲率事件不足: got=%d want>=%d", turn, exp.MinCurvatureEvents)
 	}
 	return nil
 }

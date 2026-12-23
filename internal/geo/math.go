@@ -109,19 +109,3 @@ func SignedMengerCurvature(lat1, lon1, lat2, lon2, lat3, lon3 float64) float32 {
 	}
 	return float32(k)
 }
-
-// CurveTargetSpeedMPS 依據曲率絕對值 (1/m) 與目標最大側向加速度 (m/s^2) 計算建議過彎車速 (m/s)。
-// 若曲率極小（接近直線），回傳 maxSpeedCapMPS。
-func CurveTargetSpeedMPS(absCurvature float64, targetLatAccelMPS2 float64, maxSpeedCapMPS float64) float32 {
-	if targetLatAccelMPS2 <= 0 {
-		targetLatAccelMPS2 = 2.0
-	}
-	if absCurvature < 1e-4 {
-		return float32(maxSpeedCapMPS)
-	}
-	v := math.Sqrt(targetLatAccelMPS2 / absCurvature)
-	if v > maxSpeedCapMPS {
-		v = maxSpeedCapMPS
-	}
-	return float32(v)
-}

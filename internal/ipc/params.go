@@ -74,3 +74,12 @@ func (p *Params) Put(key, value string) error {
 	}
 	return os.Rename(tmp, target)
 }
+
+// Remove 刪除指定 Param 鍵值（若檔案不存在則視為成功）。
+func (p *Params) Remove(key string) error {
+	err := os.Remove(filepath.Join(p.BaseDir, key))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}

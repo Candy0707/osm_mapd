@@ -1,4 +1,5 @@
-# 獨立建置台灣 20m DTM 道路地面高程檔（tw_roads_ground.bin.gz）並自動回包更新至 maps-latest Release
+# 獨立手動重建台灣 20m DTM 道路地面高程檔（tw_roads_ground.bin.gz）並回包更新至 maps-latest Release
+# 註：每週排程已整合至 build-osm-maps.yml 一次完成；此 workflow 供單獨重跑 DTM 時手動觸發
 # Author: Candy
 name: Build Taiwan DTM Ground Elevation
 
@@ -6,60 +7,55 @@ on:
   workflow_dispatch:
     inputs:
       dtm_release_url:
-        description: "自託管 DTM 壓縮包 URL（留空則預設使用本 repo 的 dtm-base/tw_dtm_20m.tar.gz）"
+        description: "選填：自託管 DTM 壓縮包 URL（留空則由台灣自架 Runner 直接從內政部 data.gov.tw 下載）"
         required: false
         default: ""
-  workflow_run:
-    workflows: ["Build Weekly OSM Regional Maps"]
-    types: [completed]
 
 permissions:
   contents: write
 
 jobs:
   build-tw-ground:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: 安裝 numpy 與 pyproj
-        run: pip install --no-cache-dir numpy pyproj
+      - name: 建立 Python 虛擬環境並安裝 numpy 與 pyproj
+        run: |
+          if [ ! -x .venv/bin/python ]; then
+            python3 -m venv .venv
+          fi
+          .venv/bin/pip install --quiet --no-cache-dir numpy pyproj
 
       - name: 下載目前 maps-latest 的台灣圖資與 manifest.json
         run: |
+          rm -rf work release_assets
           mkdir -p work/tiles release_assets
-          curl -fSL "https://github.com/${{ github.repository }}/releases/download/maps-latest/roads_asia_taiwan.tar.gz" \
+          curl -fSL --retry 5 --retry-delay 10 --retry-all-errors \
+            "https://github.com/${{ github.repository }}/releases/download/maps-latest/roads_asia_taiwan.tar.gz" \
             -o work/roads_asia_taiwan.tar.gz
-          curl -fSL "https://github.com/${{ github.repository }}/releases/download/maps-latest/manifest.json" \
+          curl -fSL --retry 5 --retry-delay 10 --retry-all-errors \
+            "https://github.com/${{ github.repository }}/releases/download/maps-latest/manifest.json" \
             -o work/manifest.json
           tar -xzf work/roads_asia_taiwan.tar.gz -C work/tiles
           ls -lh work/tiles/tw_roads.bin.gz
 
-      - name: 快取 DTM（tw-dtm-20m-2026-v2）
-        uses: actions/cache@v4
-        with:
-          path: dtm_cache
-          key: tw-dtm-20m-2026-v2
-
-      - name: 建置 tw_roads_ground.bin.gz（內政部 20m DTM 地面高程）
+      - name: 建置 tw_roads_ground.bin.gz（直接下載內政部 20m DTM，本機快取於 ~/.cache/osm_mapd/dtm_cache）
         env:
-          DTM_RELEASE_URL: ${{ github.event.inputs.dtm_release_url || format('https://github.com/{0}/releases/download/dtm-base/tw_dtm_20m.tar.gz', github.repository) }}
+          DTM_RELEASE_URL: ${{ github.event.inputs.dtm_release_url }}
         run: |
-          python3 scripts/build_tw_ground.py \
+          DTM_CACHE="${HOME}/.cache/osm_mapd/dtm_cache"
+          mkdir -p "$DTM_CACHE"
+          .venv/bin/python scripts/build_tw_ground.py \
             --roads work/tiles/tw_roads.bin.gz \
             --download \
-            --cache dtm_cache \
+            --cache "$DTM_CACHE" \
             --out work/tiles/tw_roads_ground.bin.gz
           ls -lh work/tiles/tw_roads_ground.bin.gz
 
       - name: 重新打包 roads_asia_taiwan.tar.gz 並更新 manifest.json
         run: |
-          python3 - << 'EOF'
+          .venv/bin/python - << 'EOF'
           import datetime, glob, hashlib, json, os, shutil, tarfile
           from pathlib import Path
 

@@ -1,5 +1,5 @@
 # 每週自動建置全球分區 OSM 離線圖資並發佈至 GitHub Releases (maps-latest)
-# 台灣 20m DTM 地面高程（tw_roads_ground.bin.gz）由獨立 workflow build-tw-ground.yml 接續建置
+# 專為台灣本地自架 Runner（self-hosted）設計：可全部下載編譯所有區域並直接抓取內政部 20m DTM 高程
 # Author: Candy
 name: Build Weekly OSM Regional Maps
 
@@ -12,14 +12,14 @@ on:
       region:
         description: "指定單一分區 ID（留空或填 all 建置所有啟用分區）"
         required: false
-        default: "asia/taiwan"
+        default: "all"
 
 permissions:
   contents: write
 
 jobs:
   prepare-matrix:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     outputs:
       matrix: ${{ steps.gen.outputs.matrix }}
     steps:
@@ -44,36 +44,48 @@ jobs:
 
   build-region:
     needs: prepare-matrix
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: 安裝 pyosmium
-        run: pip install --no-cache-dir osmium
+      - name: 建立 Python 虛擬環境並安裝依賴（osmium / numpy / pyproj）
+        run: |
+          if [ ! -x .venv/bin/python ]; then
+            python3 -m venv .venv
+          fi
+          .venv/bin/pip install --quiet --no-cache-dir osmium numpy pyproj
       - name: 下載 Geofabrik PBF (${{ matrix.id }})
         run: |
+          rm -rf build_pbf dist_roads
           mkdir -p build_pbf dist_roads
           curl -fSL --retry 5 --retry-delay 10 --retry-all-errors --connect-timeout 30 \
             "${{ matrix.pbf_url }}" -o build_pbf/region.osm.pbf
       - name: 提取道路特徵與 0.25° 網格切片
         run: |
-          python3 scripts/build_osm_tiles.py \
+          .venv/bin/python scripts/build_osm_tiles.py \
             --pbf build_pbf/region.osm.pbf \
             --region "${{ matrix.id }}" \
             --unit "${{ matrix.unit }}" \
             --out-dir dist_roads
-      - name: 台灣：建置 TWRD 單檔（tw_roads.bin.gz）並併入封包
+      - name: 台灣：建置 TWRD 單檔（tw_roads.bin.gz）+ 直接下載內政部 20m DTM（tw_roads_ground.bin.gz）並併入封包
         if: matrix.id == 'asia/taiwan'
         run: |
-          python3 scripts/build_tw_roads.py --pbf build_pbf/region.osm.pbf --out dist_roads/tiles
-          ls -lh dist_roads/tiles/tw_roads.bin.gz
-          python3 - << 'EOF'
+          DTM_CACHE="${HOME}/.cache/osm_mapd/dtm_cache"
+          mkdir -p "$DTM_CACHE"
+          .venv/bin/python scripts/build_tw_roads.py \
+            --pbf build_pbf/region.osm.pbf \
+            --out dist_roads/tiles
+          .venv/bin/python scripts/build_tw_ground.py \
+            --roads dist_roads/tiles/tw_roads.bin.gz \
+            --download \
+            --cache "$DTM_CACHE" \
+            --out dist_roads/tiles/tw_roads_ground.bin.gz
+          ls -lh dist_roads/tiles/tw_roads.bin.gz dist_roads/tiles/tw_roads_ground.bin.gz
+          cp dist_roads/tiles/tw_roads_ground.bin.gz dist_roads/tw_roads_ground.bin.gz
+          .venv/bin/python - << 'EOF'
           import glob, os, tarfile
           tars = glob.glob("dist_roads/roads_*.tar.gz")
           assert len(tars) == 1, tars
@@ -82,20 +94,26 @@ jobs:
               tar.add(f, arcname=os.path.basename(f))
           print("打包", tars[0], os.path.getsize(tars[0]))
           EOF
+      - name: 清理暫存 PBF 釋放本地磁碟空間
+        if: always()
+        run: rm -rf build_pbf
       - name: 上傳暫存產物供合併發佈
         uses: actions/upload-artifact@v4
         with:
           name: roads-${{ strategy.job-index }}
-          path: dist_roads/roads_*.tar.gz
+          path: |
+            dist_roads/roads_*.tar.gz
+            dist_roads/tw_roads_ground.bin.gz
 
   publish-release:
     needs: build-region
     if: always() && (needs.build-region.result == 'success' || needs.build-region.result == 'failure')
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
-      - name: 下載所有成功建置的分區壓縮包
-        uses: actions/download-artifact@v4
+      - name: 清理舊發佈目錄並下載所有成功建置的分區壓縮包
+        run: rm -rf release_assets && mkdir -p release_assets
+      - uses: actions/download-artifact@v4
         with:
           pattern: roads-*
           merge-multiple: true
@@ -116,8 +134,10 @@ jobs:
         with:
           tag_name: maps-latest
           make_latest: false
+          fail_on_unmatched_files: false
           name: "CandyPilot OSM Regional Maps (Latest)"
-          body: "每週自動建置之全球分區 OSM 圖資（含路名、速限、下個速限、曲率、紅綠燈、停止牌）。Author: Candy"
+          body: "每週自動建置之全球分區 OSM 圖資（含路名、速限、下個速限、曲率、紅綠燈、停止牌與台灣 20m DTM 地面高程）。Author: Candy"
           files: |
             release_assets/roads_*.tar.gz
+            release_assets/tw_roads_ground.bin.gz
             release_assets/manifest.json

@@ -138,67 +138,61 @@ def publish_live_map_data_sp(pm: Any, payload: dict[str, Any], valid: bool) -> N
   assign_if_exists(liveMap, "speedLimitAhead", float(payload.get("speed_limit_ahead", 0.0)))
   assign_if_exists(liveMap, "speedLimitAheadDistance", float(payload.get("speed_limit_ahead_distance", 0.0)))
 
-  road_name = str(payload.get("roadName", payload.get("current_road_name", "")))
-  assign_if_exists(liveMap, "roadName", road_name)
+  assign_if_exists(liveMap, "roadName", str(payload.get("roadName", payload.get("road_name", ""))))
   assign_if_exists(liveMap, "ref", str(payload.get("ref", "")))
-
-  # --- 彎道速限 ---
-  ts_target = liveMap.turnSpeed
-  assign_if_exists(ts_target, "turnSpeedLimitValid", bool(payload.get("turn_speed_limit_valid", False)))
-  assign_if_exists(ts_target, "turnSpeedLimit", float(payload.get("turn_speed_limit", 0.0)))
-  assign_if_exists(ts_target, "turnSpeedLimitEndDistance", float(payload.get("turn_speed_limit_end_distance", 0.0)))
-  assign_if_exists(ts_target, "turnSpeedLimitSign", int(payload.get("turn_speed_limit_sign", 0)))
 
   # --- 紅綠燈 ---
   tl_target = liveMap.trafficLightAhead
-  assign_if_exists(tl_target, "trafficLightAheadValid", bool(payload.get("traffic_light_ahead_valid", False)))
-  assign_if_exists(tl_target, "trafficLightAheadDistance", float(payload.get("traffic_light_ahead_distance", 0.0)))
+  assign_if_exists(tl_target, "valid", bool(payload.get("traffic_light_ahead_valid", False)))
+  assign_if_exists(tl_target, "distance", float(payload.get("traffic_light_ahead_distance", 0.0)))
 
   # --- 停止牌 ---
   ss_target = liveMap.stopSignAhead
-  assign_if_exists(ss_target, "stopSignAheadValid", bool(payload.get("stop_sign_ahead_valid", False)))
-  assign_if_exists(ss_target, "stopSignAheadDistance", float(payload.get("stop_sign_ahead_distance", 0.0)))
+  assign_if_exists(ss_target, "valid", bool(payload.get("stop_sign_ahead_valid", False)))
+  assign_if_exists(ss_target, "distance", float(payload.get("stop_sign_ahead_distance", 0.0)))
 
-  # --- 測速照相（speedCameraAheadType 已改為 Text 字串） ---
+  # --- 測速照相 ---
   sc_target = liveMap.speedCameraAhead
-  assign_if_exists(sc_target, "speedCameraAheadValid", bool(payload.get("speed_camera_ahead_valid", False)))
-  assign_if_exists(sc_target, "speedCameraAheadDistance", float(payload.get("speed_camera_ahead_distance", 0.0)))
-  assign_if_exists(sc_target, "speedCameraAheadSpeedLimit", float(payload.get("speed_camera_ahead_speed_limit", 0.0)))
-  assign_if_exists(sc_target, "speedCameraAheadType", str(payload.get("speed_camera_ahead_type", "")))
+  assign_if_exists(sc_target, "valid", bool(payload.get("speed_camera_ahead_valid", False)))
+  assign_if_exists(sc_target, "distance", float(payload.get("speed_camera_ahead_distance", 0.0)))
+  assign_if_exists(sc_target, "speedLimit", float(payload.get("speed_camera_ahead_speed_limit", 0.0)))
+  assign_if_exists(sc_target, "type", str(payload.get("speed_camera_ahead_type", "")))
 
-  # --- 即時路況事件（即時車速已統一移至 vdAhead.speedMps） ---
+  # --- 即時路況事件 ---
   ti_target = liveMap.trafficIncidentAhead
-  assign_if_exists(ti_target, "trafficIncidentAheadValid", bool(payload.get("traffic_incident_ahead_valid", False)))
-  assign_if_exists(ti_target, "trafficIncidentAheadDistance", float(payload.get("traffic_incident_ahead_distance", 0.0)))
-  assign_if_exists(ti_target, "trafficIncidentAheadType", str(payload.get("traffic_incident_ahead_type", "")))
-  assign_if_exists(ti_target, "trafficIncidentAheadDescription", str(payload.get("traffic_incident_ahead_description", "")))
+  assign_if_exists(ti_target, "valid", bool(payload.get("traffic_incident_ahead_valid", False)))
+  assign_if_exists(ti_target, "distance", float(payload.get("traffic_incident_ahead_distance", 0.0)))
+  assign_if_exists(ti_target, "type", str(payload.get("traffic_incident_ahead_type", "")))
+  assign_if_exists(ti_target, "description", str(payload.get("traffic_incident_ahead_description", "")))
 
-  # --- 曲率（後 10m ～ 前 100m 最大曲率與對應距離） ---
-  cv_target = liveMap.curvature
-  assign_if_exists(cv_target, "currentCurvature", float(payload.get("current_curvature", 0.0)))
-  assign_if_exists(cv_target, "maxUpcomingCurvature", float(payload.get("max_upcoming_curvature", 0.0)))
-  assign_if_exists(cv_target, "maxUpcomingCurvatureDistance", float(payload.get("max_upcoming_curvature_distance", 0.0)))
-  if payload.get("upcoming_curvatures"):
-    cv_target.upcomingCurvatures = [float(v) for v in payload["upcoming_curvatures"]]
-  if payload.get("upcoming_curvature_distances"):
-    cv_target.upcomingCurvatureDistances = [float(v) for v in payload["upcoming_curvature_distances"]]
+  # --- 前方道路幾何與曲率陣列（roadPath: 0..200m 每 10m 一格共 21 格，車體座標系） ---
+  rp = payload.get("road_path")
+  if isinstance(rp, dict) and hasattr(liveMap, "roadPath"):
+    rp_target = liveMap.roadPath
+    assign_if_exists(rp_target, "valid", bool(rp.get("valid", False)))
+    if rp.get("x"):
+      rp_target.x = [float(v) for v in rp["x"]]
+    if rp.get("y"):
+      rp_target.y = [float(v) for v in rp["y"]]
+    if rp.get("c"):
+      rp_target.c = [float(v) for v in rp["c"]]
+    if rp.get("t"):
+      rp_target.t = [float(v) for v in rp["t"]]
 
   # --- 獨立 CMS 路況看板 ---
-  if hasattr(liveMap, "cmsAhead"):
-    cms_target = liveMap.cmsAhead
-    assign_if_exists(cms_target, "valid", bool(payload.get("cms_valid", False)))
-    assign_if_exists(cms_target, "distance", float(payload.get("cms_distance", 0.0)))
-    assign_if_exists(cms_target, "type", str(payload.get("cms_type", "")))
-    assign_if_exists(cms_target, "text", str(payload.get("cms_text", "")))
+  cms_target = liveMap.cmsAhead
+  assign_if_exists(cms_target, "valid", bool(payload.get("cms_valid", False)))
+  assign_if_exists(cms_target, "distance", float(payload.get("cms_distance", 0.0)))
+  assign_if_exists(cms_target, "type", str(payload.get("cms_type", "")))
+  assign_if_exists(cms_target, "text", str(payload.get("cms_text", "")))
 
-  # --- 獨立 VD 車流偵測（全系統統一讀 vdAhead.speedMps） ---
-  if hasattr(liveMap, "vdAhead"):
-    vd_target = liveMap.vdAhead
-    assign_if_exists(vd_target, "valid", bool(payload.get("vd_valid", False)))
-    assign_if_exists(vd_target, "distance", float(payload.get("vd_distance", 0.0)))
-    assign_if_exists(vd_target, "speedMps", float(payload.get("vd_speed_mps", 0.0)))
-    assign_if_exists(vd_target, "occupancy", float(payload.get("vd_occupancy", 0.0)))
-    assign_if_exists(vd_target, "roadClosed", bool(payload.get("vd_road_closed", False)))
+  # --- 獨立 VD 車流偵測 ---
+  vd_target = liveMap.vdAhead
+  assign_if_exists(vd_target, "valid", bool(payload.get("vd_valid", False)))
+  assign_if_exists(vd_target, "distance", float(payload.get("vd_distance", 0.0)))
+  assign_if_exists(vd_target, "speedMps", float(payload.get("vd_speed_mps", 0.0)))
+  assign_if_exists(vd_target, "occupancy", float(payload.get("vd_occupancy", 0.0)))
+  assign_if_exists(vd_target, "roadClosed", bool(payload.get("vd_road_closed", False)))
 
   pm.send("liveMapDataSP", msg)
 

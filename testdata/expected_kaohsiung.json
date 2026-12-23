@@ -8,5 +8,5 @@
   "min_stop_sign_hits": 3,
   "min_speed_camera_hits": 3,
   "min_next_speed_limits": 4,
-  "min_turn_speed_events": 3
+  "min_curvature_events": 3
 }

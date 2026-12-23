@@ -47,11 +47,3 @@ func TestSignedMengerCurvature(t *testing.T) {
 		t.Fatalf("預期右彎曲率約 -0.01 (1/m)，實際得到 %.5f", kRight)
 	}
 }
-
-func TestCurveTargetSpeedMPS(t *testing.T) {
-	// k = 0.01 (R=100m), a_lat = 2.0 m/s^2 -> v = sqrt(200) ≈ 14.14 m/s
-	v := CurveTargetSpeedMPS(0.01, 2.0, 40.0)
-	if math.Abs(float64(v)-14.142) > 0.05 {
-		t.Fatalf("預期過彎建議車速約 14.14 m/s，實際得到 %.3f", v)
-	}
-}

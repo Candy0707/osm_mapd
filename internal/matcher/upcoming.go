@@ -68,8 +68,8 @@ func (e *Engine) EvaluateWithTraffic(gps types.GPSLocationIns, snap types.Traffi
 	backSamples := e.traceBackwardPath(match, tiles, 20.0)
 	samples := e.traceUpcomingPath(match, tiles, &out)
 
-	// 3. 計算當前曲率、後 10m～前 100m 最大曲率與距離、等距曲率陣列與彎道建議車速
-	e.computeCurvatureAndTurnSpeed(backSamples, samples, &out)
+	// 3. 計算前方道路幾何與曲率陣列 roadPath（0..200m 每 10m 一格共 21 格，車體座標系）
+	e.computeRoadPath(backSamples, samples, gps.Speed, &out)
 
 	// 4. 檢查前方紅綠燈與停止牌（比對節點 ID 與線段投影鄰近座標）
 	e.findUpcomingNodeFeatures(samples, tiles, &out)
@@ -425,10 +425,10 @@ func findNextConnectedWay(
 // 沿路徑每 1m 線性內插取點，以前後各 10m（總跨距 20m）的三點計算有號 Menger 曲率；
 // 最大曲率視窗放寬為「後 10m ～ 前 100m」（[-10m, +100m]），並同步輸出最大曲率值與對應距離。
 const (
-	curvResampleM    = 1.0
-	curvChordM       = 10.0
-	curvWindowBackM  = -10.0
-	curvWindowAheadM = 100.0
+	curvResampleM     = 1.0
+	curvChordM        = 10.0
+	roadPathStepM     = 10.0
+	roadPathNumPoints = 21 // 0m, 10m, ..., 200m
 )
 
 type curvPoint struct {
@@ -495,67 +495,112 @@ func resampledCurvature(backSamples, fwdSamples []pathSample) []curvPoint {
 	return out
 }
 
-// computeCurvatureAndTurnSpeed 生成等距曲率陣列、後 10m～前 100m 最大曲率與距離，以及建議過彎車速。
-func (e *Engine) computeCurvatureAndTurnSpeed(backSamples, fwdSamples []pathSample, out *types.LiveMapDataSP) {
-	cps := resampledCurvature(backSamples, fwdSamples)
-	if len(cps) == 0 {
+// interpCurvatureAt 在已按 distM 排序的 1m 重取樣曲率點中，線性內插距離 d 處的有號曲率。
+func interpCurvatureAt(cps []curvPoint, d float64) float64 {
+	n := len(cps)
+	if n == 0 || d < cps[0].distM || d > cps[n-1].distM {
+		return 0.0
+	}
+	// cps 為每 1m 均勻間距，可直接 O(1) 索引定位
+	f := (d - cps[0].distM) / curvResampleM
+	i := int(math.Floor(f))
+	if i < 0 {
+		return cps[0].k
+	}
+	if i >= n-1 {
+		return cps[n-1].k
+	}
+	t := f - float64(i)
+	return cps[i].k + (cps[i+1].k-cps[i].k)*t
+}
+
+// interpLatLonAt 在已按 distM 排序的展開路徑樣本中，線性內插指定弧長距離 d 處的經緯度。
+func interpLatLonAt(samples []pathSample, d float64) (float64, float64, bool) {
+	n := len(samples)
+	if n == 0 || d < samples[0].distM || d > samples[n-1].distM {
+		return 0, 0, false
+	}
+	if d == samples[0].distM {
+		return samples[0].lat, samples[0].lon, true
+	}
+	for j := 0; j < n-1; j++ {
+		a, b := samples[j], samples[j+1]
+		if d <= b.distM {
+			t := 0.0
+			if b.distM > a.distM {
+				t = (d - a.distM) / (b.distM - a.distM)
+			}
+			return a.lat + (b.lat-a.lat)*t, a.lon + (b.lon-a.lon)*t, true
+		}
+	}
+	return samples[n-1].lat, samples[n-1].lon, true
+}
+
+// computeRoadPath 計算前方 0..200m 每 10m 一格（共 21 格）之車體座標系道路幾何與曲率陣列：
+//   - x: 車體縱向位置 (m，車頭為正)
+//   - y: 車體橫向位置 (m，左正右負，與 modelV2.position 同座標系)
+//   - c: 有號曲率 (1/m，左正右負；c[0] 即當前曲率)
+//   - t: 預估到達時間 (s)；靜止／極低速 (< 0.5 m/s) 時沿用當前速限換算（無速限則預設 10 m/s）
+func (e *Engine) computeRoadPath(backSamples, fwdSamples []pathSample, speedMPS float32, out *types.LiveMapDataSP) {
+	if len(fwdSamples) < 2 {
 		return
 	}
+	cps := resampledCurvature(backSamples, fwdSamples)
 
-	// 取 distM 最接近 0m 的曲率為 CurrentCurvature
-	bestZeroDist := math.MaxFloat64
-	curvAtZero := float64(fwdSamples[0].curvature)
-	for _, c := range cps {
-		ad := math.Abs(c.distM)
-		if ad < bestZeroDist {
-			bestZeroDist = ad
-			curvAtZero = c.k
-		}
-	}
-	out.CurrentCurvature = float32(curvAtZero)
-
-	maxAbsK := 0.0
-	maxKSigned := 0.0
-	maxKDist := 0.0
-
-	// 1. 在「後 10m ～ 前 100m」視窗內找出最大曲率與其對應距離
-	// 2. 同時收集前方等距曲率剖面（0..500m，每 25m 一點）
-	nextBucket := 0.0
-	for _, c := range cps {
-		absK := math.Abs(c.k)
-		if c.distM >= curvWindowBackM && c.distM <= curvWindowAheadM && absK > maxAbsK {
-			maxAbsK = absK
-			maxKSigned = c.k
-			maxKDist = c.distM
-		}
-		if c.distM >= nextBucket && nextBucket <= 500.0 {
-			out.UpcomingCurvatures = append(out.UpcomingCurvatures, float32(c.k))
-			out.UpcomingCurvatureDistances = append(out.UpcomingCurvatureDistances, float32(c.distM))
-			nextBucket += e.curvatureStepDist
+	v := float64(speedMPS)
+	if v < 0.5 {
+		// 靜止或極低速時沿用當前道路速限（或預設 10 m/s）換算時間 t，避免除以零或時間塌縮
+		if out.SpeedLimitValid && out.SpeedLimit > 0.5 {
+			v = float64(out.SpeedLimit)
+		} else {
+			v = 10.0
 		}
 	}
 
-	out.MaxUpcomingCurvature = float32(maxAbsK)
-	out.MaxUpcomingCurvatureDistance = float32(maxKDist)
+	originLat := fwdSamples[0].lat
+	originLon := fwdSamples[0].lon
+	headRad := fwdSamples[0].bearing * math.Pi / 180.0
+	sinH := math.Sin(headRad)
+	cosH := math.Cos(headRad)
+	cosLat := math.Cos(originLat * math.Pi / 180.0)
+	const metersPerDeg = 111320.0
 
-	// 若最大曲率超過顯著彎道門檻（|k| > 0.0025，相當於半徑 < 400m），計算建議過彎車速
-	if maxAbsK > 0.0025 {
-		capSpeed := float64(40.0) // 144 km/h
-		if out.SpeedLimitValid && float64(out.SpeedLimit) < capSpeed {
-			capSpeed = float64(out.SpeedLimit)
+	xs := make([]float32, 0, roadPathNumPoints)
+	ys := make([]float32, 0, roadPathNumPoints)
+	cs := make([]float32, 0, roadPathNumPoints)
+	ts := make([]float32, 0, roadPathNumPoints)
+
+	for i := 0; i < roadPathNumPoints; i++ {
+		s := float64(i) * roadPathStepM
+		lat, lon, ok := interpLatLonAt(fwdSamples, s)
+		if !ok {
+			break
 		}
-		turnSpeed := geo.CurveTargetSpeedMPS(maxAbsK, e.targetLatAccel, capSpeed)
-		out.TurnSpeedLimitValid = true
-		out.TurnSpeedLimit = turnSpeed
-		endDist := maxKDist
-		if endDist < 0 {
-			endDist = 0
+		northM := (lat - originLat) * metersPerDeg
+		eastM := (lon - originLon) * metersPerDeg * cosLat
+
+		// 旋轉至車體座標系：x 前正、y 左正（同 openpilot modelV2.position）
+		x := eastM*sinH + northM*cosH
+		y := -eastM*cosH + northM*sinH
+
+		k := 0.0
+		if len(cps) > 0 {
+			k = interpCurvatureAt(cps, s)
 		}
-		out.TurnSpeedLimitEndDistance = float32(endDist)
-		if maxKSigned > 0 {
-			out.TurnSpeedLimitSign = 1 // 左彎
-		} else if maxKSigned < 0 {
-			out.TurnSpeedLimitSign = -1 // 右彎
+
+		xs = append(xs, float32(x))
+		ys = append(ys, float32(y))
+		cs = append(cs, float32(k))
+		ts = append(ts, float32(s/v))
+	}
+
+	if len(xs) > 0 {
+		out.RoadPath = types.RoadPath{
+			Valid: true,
+			X:     xs,
+			Y:     ys,
+			C:     cs,
+			T:     ts,
 		}
 	}
 }
@@ -867,7 +912,42 @@ func matches1968RoadAndDirection(inc *types.TrafficIncident, curWay *types.Way, 
 	return false
 }
 
-// findUpcomingTrafficIncident 比對前方 1200m 內的公開即時路況事件（支援經緯度投影與 1min_incident 道路編號+方向比對）。
+// extractIncidentBearing 從路況事件的 DirectionID、RoadName 或 Description 萃取明確單一方向航向（雙向或不確定回傳 false）。
+func extractIncidentBearing(inc *types.TrafficIncident) (float64, bool) {
+	switch inc.DirectionID {
+	case 1:
+		return 90, true
+	case 2:
+		return 270, true
+	case 3:
+		return 180, true
+	case 4:
+		return 0, true
+	}
+	text := inc.RoadName + " " + inc.Description
+	if strings.Contains(text, "雙向") {
+		return 0, false
+	}
+	var matched []float64
+	if strings.Contains(text, "北上") || strings.Contains(text, "北向") || strings.Contains(text, "往北") {
+		matched = append(matched, 0)
+	}
+	if strings.Contains(text, "南下") || strings.Contains(text, "南向") || strings.Contains(text, "往南") {
+		matched = append(matched, 180)
+	}
+	if strings.Contains(text, "東向") || strings.Contains(text, "東行") || strings.Contains(text, "往東") {
+		matched = append(matched, 90)
+	}
+	if strings.Contains(text, "西向") || strings.Contains(text, "西行") || strings.Contains(text, "往西") {
+		matched = append(matched, 270)
+	}
+	if len(matched) == 1 {
+		return matched[0], true
+	}
+	return 0, false
+}
+
+// findUpcomingTrafficIncident 比對前方 1200m 內的公開即時路況事件（支援經緯度投影、對向過濾與 1min_incident 道路編號+方向比對）。
 func (e *Engine) findUpcomingTrafficIncident(
 	samples []pathSample,
 	incidents []types.TrafficIncident,
@@ -891,6 +971,7 @@ func (e *Engine) findUpcomingTrafficIncident(
 			}
 			continue
 		}
+		dirBrng, hasDir := extractIncidentBearing(inc)
 
 		for j := 1; j < len(samples); j++ {
 			sA := samples[j-1]
@@ -905,6 +986,12 @@ func (e *Engine) findUpcomingTrafficIncident(
 			alongDist := sA.distM + segT*segLen
 			if alongDist < 0 || alongDist >= bestDist {
 				continue
+			}
+			if hasDir {
+				segBrng := geo.BearingDeg(sA.lat, sA.lon, sB.lat, sB.lon)
+				if geo.AngleDiffDeg(segBrng, dirBrng) > 75.0 {
+					continue
+				}
 			}
 			bestDist = alongDist
 			bestInc = inc

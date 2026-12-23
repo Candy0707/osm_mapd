@@ -1,5 +1,6 @@
 // osm_mapd — CandyPilot 專用超輕量級 Go 離線地圖、測速照相與免金鑰即時路況守護程式。
 // 訂閱 gpsLocationIns，輸出沿用並擴充 sunnypilot 規格的 liveMapDataSP。
+// 原生相容 sunnypilot osm.py Params（OsmLocationName/OsmStateName/OsmDownloadedDate/OsmDbUpdatesCheck/Mapd_ClearCache/MapdVersion/OSMDownloadProgress）。
 // Author: Candy
 package main
 
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -30,16 +32,16 @@ var Version = "dev"
 
 // 幀頻調度常數（以 gpsLocationIns 10 Hz 為基準）：
 const (
-	idleTimeoutFrames      uint64 = 5      // IPC 讀取 500ms 逾時折算 5 幀（無 GPS／室內連 Wi-Fi 待機同樣推進排程）
-	preloadEveryFrames     uint64 = 10     // 每 10 幀（約 1 秒）檢查 TWRD 視窗重建或鄰近圖磚預載
-	statusEveryFrames      uint64 = 50     // 每 50 幀（約 5 秒）寫入 Params 狀態並熱讀目標側向加速度
-	trafficEveryFrames     uint64 = 200    // 每 200 幀（約 20 秒）輪詢 1 個免金鑰路況來源（6 來源完整一輪約 120 秒）
-	firstUpdateDelayFrames uint64 = 50     // 啟動後第 50 幀（約 5 秒）執行首次圖資／測速包同步
-	retryUpdateFrames      uint64 = 600    // 本機尚無道路圖資時，每 600 幀（約 60 秒）重試同步
-	regularUpdateFrames    uint64 = 216000 // 本機已有道路圖資時，每 216000 幀（約 6 小時）定期檢查更新
+	idleTimeoutFrames      uint64 = 5    // IPC 讀取 500ms 逾時折算 5 幀（無 GPS／室內連 Wi-Fi 待機同樣推進排程）
+	preloadEveryFrames     uint64 = 10   // 每 10 幀（約 1 秒）檢查 TWRD 視窗重建或鄰近圖磚預載
+	statusEveryFrames      uint64 = 50   // 每 50 幀（約 5 秒）寫入 Params 狀態並檢查 UI 參數變更
+	trafficEveryFrames     uint64 = 200  // 每 200 幀（約 20 秒）輪詢 1 個免金鑰路況來源（5 來源完整一輪約 100 秒）
+	firstUpdateDelayFrames uint64 = 50   // 啟動後第 50 幀（約 5 秒）執行首次更新排程檢查
+	retryUpdateFrames      uint64 = 600  // 離線或尚無道路圖資時，每 600 幀（約 60 秒）重試同步
+	updateIntervalSec      int64  = 1800 // 每 30 分鐘（1800 秒）比對 OsmDownloadedDate 掃描一次遠端是否有更新檔
 )
 
-// regionEntry 用於自動依首次 GPS 座標對應全球分區 ID。
+// regionEntry 用於自動依首次 GPS 座標或原生 UI 國家碼對應全球分區 ID。
 type regionEntry struct {
 	ID      string     `json:"id"`
 	BBox    [4]float64 `json:"bbox"` // [minLat, minLon, maxLat, maxLon]
@@ -66,22 +68,15 @@ func main() {
 	log.Printf("[osm_mapd] 啟動 CandyPilot osm_mapd (version=%s, author=Candy, mode=single-thread-framed)", Version)
 
 	params := ipc.NewParams(*paramsDir)
+	regions := loadRegions(*regionsFile)
 	githubRepo := params.Get("OsmMapdGithubRepo", "Candy0707/osm_mapd")
-	regionParam := params.Get("OsmMapdRegion", "auto")
 	liveTrafficOn := params.GetBool("OsmMapdLiveTrafficEnabled", true)
-	targetLatAccel := params.GetFloat("OsmMapdTargetLatAccel", 2.0)
 
-	// 無 GPS（停車連 Wi-Fi）時也能立即同步：
-	// 若為 auto 模式，優先沿用上次 OsmMapdLastStatus 記錄的區域，否則預設 asia/taiwan；
-	// 之後首次收到有效 GPS 時若跨區會自動切換並立即同步。
-	autoRegionMode := regionParam == "" || regionParam == "auto"
-	regionID := regionParam
-	if autoRegionMode {
-		regionID = loadLastRegion(params)
-		if regionID == "" {
-			regionID = "asia/taiwan"
-		}
-	}
+	// 寫入原生 MapdVersion 供 sunnypilot osm.py UI 顯示版本號
+	_ = params.Put("MapdVersion", "osm_mapd "+Version)
+
+	// 依原生 OsmLocationName / OsmStateName 與 OsmMapdRegion 解析初始區域
+	regionID, autoRegionMode := resolveRegionFromParams(params, regions)
 
 	roadDir := filepath.Join(*dataDir, "roads")
 	camDir := filepath.Join(*dataDir, "cameras")
@@ -89,8 +84,8 @@ func main() {
 	_ = os.MkdirAll(camDir, 0o755)
 
 	if *checkConfig {
-		fmt.Printf("OK: version=%s dataDir=%s paramsDir=%s repo=%s region=%s liveTraffic=%v latAccel=%.2f\n",
-			Version, *dataDir, params.BaseDir, githubRepo, regionID, liveTrafficOn, targetLatAccel)
+		fmt.Printf("OK: version=%s dataDir=%s paramsDir=%s repo=%s region=%s auto=%v liveTraffic=%v\n",
+			Version, *dataDir, params.BaseDir, githubRepo, regionID, autoRegionMode, liveTrafficOn)
 		return
 	}
 
@@ -117,7 +112,7 @@ func main() {
 		}
 	}()
 
-	engine := matcher.NewEngine(activeSrc, targetLatAccel)
+	engine := matcher.NewEngine(activeSrc)
 
 	// 2. 初始化免金鑰公開即時路況管理器（無獨立執行緒，由主迴圈依幀頻輪詢）
 	var trafficMgr *traffic.Manager
@@ -125,7 +120,7 @@ func main() {
 		trafficMgr = traffic.NewManager()
 	}
 
-	// 3. 初始化 GitHub Releases 自動更新器（於同步完成回呼中直接重載或熱切換至 TWRD）
+	// 3. 初始化 GitHub Releases 自動更新器（於同步完成回呼中直接重載或熱切換至 TWRD / JSON 圖磚）
 	upd := updater.NewUpdater(githubRepo, *dataDir, func() {
 		if _, err := os.Stat(twrdPath); err == nil {
 			if twrdSrc != nil {
@@ -139,9 +134,15 @@ func main() {
 			}
 			return
 		}
+		if twrdSrc != nil {
+			_ = twrdSrc.Close()
+			twrdSrc = nil
+			activePreloader = tileLoader
+			sourceKind = "tiles"
+			engine.SetSource(tileLoader)
+		}
 		tileLoader.Invalidate()
 	})
-	regions := loadRegions(*regionsFile)
 
 	// 4. 建立與 CandyPilot cereal (gpsLocationIns -> liveMapDataSP) 的無鎖短逾時 Socket 橋接
 	bus, err := ipc.NewUnixSocketBus(*socketPath)
@@ -153,7 +154,9 @@ func main() {
 
 	gpsRegionChecked := !autoRegionMode
 	var frame uint64
+	var lastParamCheckFrame uint64
 	nextUpdateFrame := firstUpdateDelayFrames
+	forceSync := false
 
 	writeStatus := func(out types.LiveMapDataSP, incidentCount int) {
 		statusBytes, _ := json.Marshal(map[string]any{
@@ -171,16 +174,89 @@ func main() {
 		_ = params.Put("OsmMapdLastStatus", string(statusBytes))
 	}
 
-	// 統一更新排程：不論有無 GPS 定位皆可觸發（停車室內連 Wi-Fi 也能自動下載 TWRD + DTM + 測速包）
-	maybeSyncUpdate := func(out types.LiveMapDataSP, incidentCount int) {
-		if regionID == "" || frame < nextUpdateFrame {
+	// 定期檢查原生 sunnypilot UI 參數（清除快取、手動檢查更新、區域選擇變更）
+	checkNativeParams := func() {
+		if frame < lastParamCheckFrame+statusEveryFrames && lastParamCheckFrame != 0 {
 			return
 		}
-		_ = upd.SyncRegion(ctx, regionID)
+		lastParamCheckFrame = frame
+
+		// 1. 處理原生 DELETE 按鈕（Mapd_ClearCache）
+		if params.GetBool("Mapd_ClearCache", false) {
+			log.Printf("[osm_mapd] 收到 Mapd_ClearCache，清除本機離線圖資與測速快取...")
+			if twrdSrc != nil {
+				_ = twrdSrc.Close()
+				twrdSrc = nil
+				activePreloader = tileLoader
+				sourceKind = "tiles"
+				engine.SetSource(tileLoader)
+			}
+			clearDirContents(roadDir)
+			clearDirContents(camDir)
+			tileLoader.Invalidate()
+			_ = params.Put("OsmDownloadedDate", "0.0")
+			_ = params.Remove("OSMDownloadProgress")
+			_ = params.Put("Mapd_ClearCache", "0")
+			nextUpdateFrame = frame + retryUpdateFrames
+		}
+
+		// 2. 偵測 UI 區域變更（OsmLocationName / OsmStateName / OsmMapdRegion）
+		newRegion, newAuto := resolveRegionFromParams(params, regions)
+		if !newAuto && newRegion != "" && newRegion != regionID {
+			log.Printf("[osm_mapd] 偵測到 UI 區域變更: %s -> %s，排程立即同步", regionID, newRegion)
+			regionID = newRegion
+			autoRegionMode = false
+			gpsRegionChecked = true
+			forceSync = true
+		} else if newAuto && !autoRegionMode {
+			autoRegionMode = true
+			gpsRegionChecked = false
+		}
+
+		// 3. 處理原生 CHECK / Start Download 按鈕（OsmDbUpdatesCheck）
+		if params.GetBool("OsmDbUpdatesCheck", false) {
+			forceSync = true
+		}
+	}
+
+	// 統一更新排程：以 OsmDownloadedDate（持久化 Unix 時間戳）實作每 30 分鐘掃描一次更新，
+	// 並支援 OsmDbUpdatesCheck 立即觸發與 OSMDownloadProgress 原生進度回報。
+	maybeSyncUpdate := func(out types.LiveMapDataSP, incidentCount int) {
+		checkNativeParams()
+		if regionID == "" {
+			return
+		}
+
+		hasTiles := hasRoadTiles(*dataDir)
+		nowUnix := time.Now().Unix()
+		lastCheckedUnix := int64(params.GetFloat("OsmDownloadedDate", 0.0))
+		dueByInterval := (nowUnix - lastCheckedUnix) >= updateIntervalSec
+
+		shouldSync := forceSync || (frame >= nextUpdateFrame && (!hasTiles || dueByInterval))
+		if !shouldSync {
+			return
+		}
+
+		manualCheck := params.GetBool("OsmDbUpdatesCheck", false)
+		forceSync = false
+
+		_ = params.Put("OSMDownloadProgress", `{"total_files":2,"downloaded_files":0}`)
+		syncErr := upd.SyncRegion(ctx, regionID)
+		if syncErr == nil {
+			_ = params.Put("OSMDownloadProgress", `{"total_files":2,"downloaded_files":2}`)
+			_ = params.Put("OsmDownloadedDate", fmt.Sprintf("%d.0", time.Now().Unix()))
+		}
+		_ = params.Remove("OSMDownloadProgress")
+		if manualCheck {
+			_ = params.Put("OsmDbUpdatesCheck", "0")
+		}
+
 		writeStatus(out, incidentCount)
-		if hasRoadTiles(*dataDir) {
-			nextUpdateFrame = frame + regularUpdateFrames
+		if syncErr == nil && hasRoadTiles(*dataDir) {
+			// 成功完成本次掃描，下一次改由 OsmDownloadedDate + 30 分鐘門檻控制
+			nextUpdateFrame = frame + statusEveryFrames
 		} else {
+			// 離線或尚無圖資，約 60 秒後重試
 			nextUpdateFrame = frame + retryUpdateFrames
 		}
 	}
@@ -223,7 +299,7 @@ func main() {
 			if autoReg := detectRegion(regions, gps.Latitude, gps.Longitude); autoReg != "" && autoReg != regionID {
 				log.Printf("[osm_mapd] 依 gpsLocationIns 切換自動偵測區域: %s -> %s", regionID, autoReg)
 				regionID = autoReg
-				nextUpdateFrame = frame
+				forceSync = true
 			}
 		}
 
@@ -246,9 +322,8 @@ func main() {
 			activePreloader.StepPreload(gps.Latitude, gps.Longitude)
 		}
 
-		// B. 每 50 幀（約 5 秒）：熱讀 Params 側向加速度設定並寫入狀態供 CandyPilot UI 顯示
+		// B. 每 50 幀（約 5 秒）：寫入狀態供 CandyPilot UI 顯示
 		if frame%statusEveryFrames == 0 {
-			engine.SetTargetLatAccel(params.GetFloat("OsmMapdTargetLatAccel", targetLatAccel))
 			writeStatus(out, liveCount)
 		}
 
@@ -257,8 +332,84 @@ func main() {
 			trafficMgr.Step(ctx)
 		}
 
-		// D. 依幀距執行離線圖資／測速包同步（尚無圖資每 600 幀重試，有圖資後每 216000 幀檢查更新）
+		// D. 依 OsmDownloadedDate 每 30 分鐘掃描更新（離線或無圖資每 60 秒重試；OsmDbUpdatesCheck 立即執行）
 		maybeSyncUpdate(out, liveCount)
+	}
+}
+
+// mapLocationToRegionID 將原生 OsmLocationName（ISO-2 國碼或直接分區 ID）與 OsmStateName 對應至 config/regions.json ID。
+func mapLocationToRegionID(loc, state string, regions []regionEntry) string {
+	locTrim := strings.TrimSpace(loc)
+	if locTrim == "" || strings.EqualFold(locTrim, "auto") {
+		return ""
+	}
+	// 1. 若 UI 直接填入 config/regions.json 的分區 ID（如 "asia/taiwan"），直接採用
+	for _, r := range regions {
+		if strings.EqualFold(r.ID, locTrim) {
+			return r.ID
+		}
+	}
+	// 2. 對應 sunnypilot 原生 ISO-2 國家代碼 + 美國州別代碼
+	code := strings.ToUpper(locTrim)
+	st := strings.ToUpper(strings.TrimSpace(state))
+	switch code {
+	case "TW":
+		return "asia/taiwan"
+	case "JP":
+		return "asia/japan"
+	case "KR":
+		return "asia/south-korea"
+	case "DE":
+		return "europe/germany"
+	case "AU":
+		return "australia-oceania/australia"
+	case "US":
+		if st != "" && st != "ALL" {
+			// 例如 US + CA -> north-america/us-california
+			if st == "CA" || st == "CALIFORNIA" {
+				return "north-america/us-california"
+			}
+			cand := "north-america/us-" + strings.ToLower(st)
+			for _, r := range regions {
+				if r.ID == cand {
+					return r.ID
+				}
+			}
+		}
+		return "north-america/us-california"
+	}
+	return ""
+}
+
+// resolveRegionFromParams 依優先序解析目標圖資區域：
+// 1. 原生 OsmLocationName (+ OsmStateName)
+// 2. 自訂 OsmMapdRegion（非 auto 時）
+// 3. auto 模式：優先沿用上次 OsmMapdLastStatus 記錄之區域，否則預設 asia/taiwan（收到 GPS 後自動校準）
+func resolveRegionFromParams(params *ipc.Params, regions []regionEntry) (string, bool) {
+	if mapped := mapLocationToRegionID(params.Get("OsmLocationName", ""), params.Get("OsmStateName", "All"), regions); mapped != "" {
+		return mapped, false
+	}
+	regionParam := strings.TrimSpace(params.Get("OsmMapdRegion", "auto"))
+	if regionParam != "" && !strings.EqualFold(regionParam, "auto") {
+		if mapped := mapLocationToRegionID(regionParam, "", regions); mapped != "" {
+			return mapped, false
+		}
+		return regionParam, false
+	}
+	last := loadLastRegion(params)
+	if last == "" {
+		last = "asia/taiwan"
+	}
+	return last, true
+}
+
+func clearDirContents(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
 	}
 }
 

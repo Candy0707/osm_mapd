@@ -63,12 +63,15 @@ func NewUpdater(githubRepo, dataRootDir string, onUpdated func()) *Updater {
 }
 
 // SyncRegion 同時檢查並更新指定區域的每週 OSM 地圖與每日測速照相包。
+// 若兩者皆因離線或網路錯誤無法檢查，回傳非 nil 錯誤供主迴圈於短週期重試。
 func (u *Updater) SyncRegion(ctx context.Context, regionID string) error {
 	var updated bool
+	var roadsErr, camErr error
 
 	// 1. 檢查每週 OSM 地圖（Release Tag: maps-latest）
 	mapsManifestURL := fmt.Sprintf("https://github.com/%s/releases/download/maps-latest/manifest.json", u.GithubRepo)
 	if changed, err := u.syncArtifact(ctx, mapsManifestURL, regionID, "roads"); err != nil {
+		roadsErr = err
 		log.Printf("[updater] OSM 地圖檢查略過: %v", err)
 	} else if changed {
 		updated = true
@@ -77,6 +80,7 @@ func (u *Updater) SyncRegion(ctx context.Context, regionID string) error {
 	// 2. 檢查每日測速照相（Release Tag: cameras-latest）
 	camManifestURL := fmt.Sprintf("https://github.com/%s/releases/download/cameras-latest/cameras-manifest.json", u.GithubRepo)
 	if changed, err := u.syncArtifact(ctx, camManifestURL, regionID, "cameras"); err != nil {
+		camErr = err
 		log.Printf("[updater] 測速照相檢查略過: %v", err)
 	} else if changed {
 		updated = true
@@ -84,6 +88,9 @@ func (u *Updater) SyncRegion(ctx context.Context, regionID string) error {
 
 	if updated && u.OnUpdated != nil {
 		u.OnUpdated()
+	}
+	if roadsErr != nil && camErr != nil {
+		return fmt.Errorf("roads: %v; cameras: %v", roadsErr, camErr)
 	}
 	return nil
 }

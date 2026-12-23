@@ -67,7 +67,7 @@ struct GpsLocationIns {
 `osm_mapd_launcher.py` 透過 `assign_if_exists` 寫入 `cereal/custom.capnp` 的巢狀 `LiveMapDataSP` 欄位：
 
 - 頂層欄位：`speedLimitValid @0`、`speedLimit @1`、`speedLimitAheadValid @2`、`speedLimitAhead @3`、`speedLimitAheadDistance @4`、`roadName @5`、`ref @6`
-- 子結構：`turnSpeed @7`、`trafficLightAhead @8`、`stopSignAhead @9`、`speedCameraAhead @10`（`speedCameraAheadType` 為 `Text`）、`trafficIncidentAhead @11`（移除 `trafficLiveSpeedMps`）、`curvature @12`（新增 `maxUpcomingCurvatureDistance`，最大曲率視窗為後 10m～前 100m）、`cmsAhead @13`（獨立 CMS 看板）、`vdAhead @14`（獨立 VD 車流，全系統統一讀 `vdAhead.speedMps`）
+- 子結構：`trafficLightAhead @8`、`stopSignAhead @9`、`speedCameraAhead @10`（`type` 為 `Text`）、`trafficIncidentAhead @11`（移除 `trafficLiveSpeedMps`）、`curvature @12`（`curvature`、`desiredCurvature`、`desiredsCurvature :Log.XYZTData`，已移除彎道減速判斷）、`cmsAhead @13`（獨立 CMS 看板）、`vdAhead @14`（獨立 VD 車流，全系統統一讀 `vdAhead.speedMps`）
 
 確認 `cereal/services.py` 中已註冊 `"gpsLocationIns"` 與 `"liveMapDataSP"`。
 
@@ -96,7 +96,6 @@ PythonProcess(
 | `OsmMapdRegion` | String | `"auto"` | 區域代碼（如 `"asia/taiwan"`），`"auto"` 會依首次 GPS 自動決定 |
 | `OsmMapdGithubRepo` | String | `"Candy0707/osm_mapd"` | GitHub Releases 來源倉庫 |
 | `OsmMapdLiveTrafficEnabled` | Bool (`"1"`/`"0"`) | `"1"` | 啟用 / 停用車機端免費公開即時路況輪詢 |
-| `OsmMapdTargetLatAccel` | Float String | `"2.0"` | 彎道建議車速計算用之目標側向加速度（m/s²） |
 | `OsmMapdGpsService` | String | `"gpsLocationIns"` | 訂閱的 GPS 服務名稱（預設 `gpsLocationIns`） |
 | `OsmMapdLastStatus` | JSON String（唯讀） | `{}` | 寫出目前版本、區域、圖資模式（`twrd`/`tiles`）、路名、速限、路況件數與 DTM 相對高度觀測值 |
 
@@ -115,11 +114,11 @@ if sm.updated['liveMapDataSP']:
   next_limit_dist = map_data.speedLimitAheadDistance
 
   # 紅綠燈與停止牌
-  has_tl = map_data.trafficLightAhead.trafficLightAheadValid and map_data.trafficLightAhead.trafficLightAheadDistance < 120.0
-  has_stop = map_data.stopSignAhead.stopSignAheadValid and map_data.stopSignAhead.stopSignAheadDistance < 100.0
+  has_tl = map_data.trafficLightAhead.valid and map_data.trafficLightAhead.distance < 120.0
+  has_stop = map_data.stopSignAhead.valid and map_data.stopSignAhead.distance < 100.0
 
   # 測速照相預警
-  has_cam = map_data.speedCameraAhead.speedCameraAheadValid and map_data.speedCameraAhead.speedCameraAheadDistance < 400.0
+  has_cam = map_data.speedCameraAhead.valid and map_data.speedCameraAhead.distance < 400.0
   cam_limit = map_data.speedCameraAhead.speedCameraAheadSpeedLimit
 ```
 
