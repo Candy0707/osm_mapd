@@ -201,7 +201,7 @@ type TrafficSnapshot struct {
 	VD        []VDReading
 }
 
-// RoadPath 對應 liveMapDataSP.roadPath 結構（沿前方道路每 10m 一格，0..200m 共 21 格，車體座標系）。
+// RoadPath 對應 liveMapDataSP.roadPath 結構（沿前方道路每 10m 一格，-10..200m 共 22 格，車體座標系）。
 // x=車體縱向位置(m, +前), y=車體橫向位置(m, +左/-右, 同 modelV2), c=有號曲率(1/m, +左/-右), t=預估到達時間(s)。
 type RoadPath struct {
 	Valid bool      `json:"valid"`
@@ -261,7 +261,7 @@ type LiveMapDataSP struct {
 	VDOccupancy  float32 `json:"vd_occupancy"`   // %
 	VDRoadClosed bool    `json:"vd_road_closed"` // Speed == -1
 
-	// --- 前方道路幾何與曲率陣列（對應 liveMapDataSP.roadPath，每 10m 一格共 21 格：0..200m） ---
+	// --- 前方道路幾何與曲率陣列（對應 liveMapDataSP.roadPath，每 10m 一格共 22 格：-10..200m） ---
 	RoadPath RoadPath `json:"road_path"`
 
 	// --- 道路重疊與內政部 DTM 地面高程觀測欄位 ---
