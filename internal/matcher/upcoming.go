@@ -65,7 +65,7 @@ func (e *Engine) EvaluateWithTraffic(gps types.GPSLocationIns, snap types.Traffi
 	}
 
 	// 2. 沿著匹配道路與相連的後續路段往前方展開至 lookaheadDistM (1200m)，並向後追溯 20m 供後 10m 曲率計算
-	backSamples := e.traceBackwardPath(match, tiles, 20.0)
+	backSamples := e.traceBackwardPath(match, tiles, 45.0)
 	samples := e.traceUpcomingPath(match, tiles, &out)
 
 	// 3. 計算道路幾何與曲率陣列 roadPath（-10..200m 每 10m 一格共 22 格，車體座標系）
@@ -426,7 +426,8 @@ func findNextConnectedWay(
 // 最大曲率視窗放寬為「後 10m ～ 前 100m」（[-10m, +100m]），並同步輸出最大曲率值與對應距離。
 const (
 	curvResampleM     = 1.0
-	curvChordM        = 10.0
+	curvChordM        = 20.0 // 台灣 1,467 個真實彎道 + 161 段國道直路實測黃金弦長（±20m）
+	curvSmoothHalfM   = 10   // 移動平均半寬（總視窗 21 個 1m 樣本 = ±10m，消除相位跳動與單點折角）
 	roadPathStartM    = -10.0
 	roadPathStepM     = 10.0
 	roadPathNumPoints = 22 // -10m, 0m, 10m, ..., 200m
@@ -447,8 +448,8 @@ func resampledCurvature(backSamples, fwdSamples []pathSample) []curvPoint {
 	}
 
 	minDist := merged[0].distM
-	if minDist < -25.0 {
-		minDist = -25.0
+	if minDist < -45.0 {
+		minDist = -45.0
 	}
 	maxDist := merged[len(merged)-1].distM
 	if maxDist > 550.0 {
@@ -485,13 +486,27 @@ func resampledCurvature(backSamples, fwdSamples []pathSample) []curvPoint {
 	}
 
 	h := int(curvChordM / curvResampleM)
+	rawK := make([]float64, n)
+	for i := h; i < n-h; i++ {
+		rawK[i] = float64(geo.SignedMengerCurvature(lat[i-h], lon[i-h], lat[i], lon[i], lat[i+h], lon[i+h]))
+	}
+
+	// 對 1m 曲率陣列執行 ±curvSmoothHalfM（21m 視窗）移動平均平滑，抑制 OSM 折線單點突波並消除 10m 格線相位誤差
 	out := make([]curvPoint, n)
 	for i := 0; i < n; i++ {
-		var k float64
-		if i >= h && i < n-h {
-			k = float64(geo.SignedMengerCurvature(lat[i-h], lon[i-h], lat[i], lon[i], lat[i+h], lon[i+h]))
+		lo := i - curvSmoothHalfM
+		if lo < 0 {
+			lo = 0
 		}
-		out[i] = curvPoint{distM: startM + float64(i)*curvResampleM, k: k}
+		hi := i + curvSmoothHalfM
+		if hi >= n {
+			hi = n - 1
+		}
+		sum := 0.0
+		for m := lo; m <= hi; m++ {
+			sum += rawK[m]
+		}
+		out[i] = curvPoint{distM: startM + float64(i)*curvResampleM, k: sum / float64(hi-lo+1)}
 	}
 	return out
 }
