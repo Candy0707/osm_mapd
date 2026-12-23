@@ -85,12 +85,12 @@ func (e *Engine) EvaluateWithTraffic(gps types.GPSLocationIns, snap types.Traffi
 
 	// 7. 檢查前方獨立 CMS 資訊可變標誌（含 RoadDirection 方向過濾）
 	if len(snap.CMS) > 0 {
-		e.findUpcomingCMS(samples, snap.CMS, &out)
+		e.findUpcomingCMS(samples, snap.CMS, match.Way, &out)
 	}
 
 	// 8. 檢查前方獨立 VD 車流偵測器（含 Bearing/BiDirectional 方向過濾，全系統統一輸出 vdAhead.speedMps）
 	if len(snap.VD) > 0 {
-		e.findUpcomingVD(samples, snap.VD, &out)
+		e.findUpcomingVD(samples, snap.VD, match.Way, &out)
 	}
 
 	return out
@@ -974,7 +974,69 @@ func extractIncidentBearing(inc *types.TrafficIncident) (float64, bool) {
 	return 0, false
 }
 
-// findUpcomingTrafficIncident 比對前方 1200m 內的公開即時路況事件（支援經緯度投影、對向過濾與 1min_incident 道路編號+方向比對）。
+const (
+	trafficMaxLatDistM    = 45.0
+	incidentMaxLookaheadM = 1200.0
+	cmsVDMaxLookaheadM    = 1500.0
+)
+
+// isHighGradeWay 判斷目前行駛道路是否屬於國道、快速道路或其匝道。
+func isHighGradeWay(w *types.Way) bool {
+	if w == nil {
+		return false
+	}
+	switch w.Highway {
+	case "motorway", "motorway_link", "trunk", "trunk_link":
+		return true
+	default:
+		return false
+	}
+}
+
+// isFreewayOrExpresswayIncident 判斷即時路況事件是否屬於國道／快速公路事件。
+func isFreewayOrExpresswayIncident(inc *types.TrafficIncident) bool {
+	if inc == nil {
+		return false
+	}
+	if inc.Source == "tw_freeway_1968" || inc.Source == "tw_freeway_1968_1min" {
+		return true
+	}
+	if inc.FreewayID != "" || inc.ExpresswayID != "" {
+		return true
+	}
+	return strings.Contains(inc.RoadName, "國道") ||
+		strings.Contains(inc.RoadName, "快速公路") ||
+		strings.Contains(inc.RoadName, "快速道路")
+}
+
+// allowIncidentOnWay 檢查有座標的路況事件是否允許匹配至目前道路（避免國道事件誤報至平行／橋下平面道路）。
+func allowIncidentOnWay(inc *types.TrafficIncident, curWay *types.Way, headingDeg float64) bool {
+	if !isFreewayOrExpresswayIncident(inc) {
+		return true
+	}
+	if curWay == nil || !isHighGradeWay(curWay) {
+		return false
+	}
+	// 主線且具備明確國道/快速公路編號時，進一步核對道路編號與方向，避免相鄰國道互相干擾
+	if (inc.FreewayID != "" || inc.ExpresswayID != "") &&
+		!strings.HasSuffix(curWay.Highway, "_link") {
+		return matches1968RoadAndDirection(inc, curWay, headingDeg)
+	}
+	return true
+}
+
+// allowSensorOnWay 檢查 CMS/VD 設備是否允許匹配至目前道路（避免國道設備誤報至平面道路）。
+func allowSensorOnWay(roadClass int, roadName string, curWay *types.Way) bool {
+	if roadClass == 0 || roadClass == 1 ||
+		strings.Contains(roadName, "國道") ||
+		strings.Contains(roadName, "快速公路") ||
+		strings.Contains(roadName, "快速道路") {
+		return curWay != nil && isHighGradeWay(curWay)
+	}
+	return true
+}
+
+// findUpcomingTrafficIncident 比對前方 1200m 內的公開即時路況事件（支援道路等級／編號過濾、45m 橫向投影、對向過濾與 1min_incident 無座標備援）。
 func (e *Engine) findUpcomingTrafficIncident(
 	samples []pathSample,
 	incidents []types.TrafficIncident,
@@ -998,20 +1060,23 @@ func (e *Engine) findUpcomingTrafficIncident(
 			}
 			continue
 		}
+		if !allowIncidentOnWay(inc, curWay, headingDeg) {
+			continue
+		}
 		dirBrng, hasDir := extractIncidentBearing(inc)
 
 		for j := 1; j < len(samples); j++ {
 			sA := samples[j-1]
 			sB := samples[j]
-			if sA.distM >= bestDist {
+			if sA.distM > incidentMaxLookaheadM || sA.distM >= bestDist {
 				break
 			}
 			latDist, segT, segLen := geo.ProjectPointToSegmentM(inc.Lat, inc.Lon, sA.lat, sA.lon, sB.lat, sB.lon)
-			if latDist > 120.0 {
+			if latDist > trafficMaxLatDistM {
 				continue
 			}
 			alongDist := sA.distM + segT*segLen
-			if alongDist < 0 || alongDist >= bestDist {
+			if alongDist < 0 || alongDist > incidentMaxLookaheadM || alongDist >= bestDist {
 				continue
 			}
 			if hasDir {
@@ -1038,8 +1103,8 @@ func (e *Engine) findUpcomingTrafficIncident(
 	}
 }
 
-// findUpcomingCMS 比對前方 1500m 內最近的同向 CMS 資訊可變標誌，獨立寫入 LiveMapDataSP.CMS* 欄位。
-func (e *Engine) findUpcomingCMS(samples []pathSample, cmsList []types.CMSMessage, out *types.LiveMapDataSP) {
+// findUpcomingCMS 比對前方 1500m 內最近的同向 CMS 資訊可變標誌（含道路等級與 45m 橫向距離過濾），獨立寫入 LiveMapDataSP.CMS* 欄位。
+func (e *Engine) findUpcomingCMS(samples []pathSample, cmsList []types.CMSMessage, curWay *types.Way, out *types.LiveMapDataSP) {
 	if len(samples) < 2 {
 		return
 	}
@@ -1051,20 +1116,23 @@ func (e *Engine) findUpcomingCMS(samples []pathSample, cmsList []types.CMSMessag
 		if cms.Lat == 0 && cms.Lon == 0 {
 			continue
 		}
+		if !allowSensorOnWay(cms.RoadClass, cms.RoadName, curWay) {
+			continue
+		}
 		dirBrng, hasDir := cardinalToBearing(cms.RoadDirection)
 
 		for j := 1; j < len(samples); j++ {
 			sA := samples[j-1]
 			sB := samples[j]
-			if sA.distM > 1500.0 || sA.distM >= bestDist {
+			if sA.distM > cmsVDMaxLookaheadM || sA.distM >= bestDist {
 				break
 			}
 			latDist, segT, segLen := geo.ProjectPointToSegmentM(cms.Lat, cms.Lon, sA.lat, sA.lon, sB.lat, sB.lon)
-			if latDist > 120.0 {
+			if latDist > trafficMaxLatDistM {
 				continue
 			}
 			alongDist := sA.distM + segT*segLen
-			if alongDist < 0 || alongDist > 1500.0 || alongDist >= bestDist {
+			if alongDist < 0 || alongDist > cmsVDMaxLookaheadM || alongDist >= bestDist {
 				continue
 			}
 			if hasDir {
@@ -1086,8 +1154,8 @@ func (e *Engine) findUpcomingCMS(samples []pathSample, cmsList []types.CMSMessag
 	}
 }
 
-// findUpcomingVD 比對前方 1500m 內最近的同向 VD 車輛偵測器（優先主線 DetectionType==1），獨立寫入 LiveMapDataSP.VD* 欄位。
-func (e *Engine) findUpcomingVD(samples []pathSample, vdList []types.VDReading, out *types.LiveMapDataSP) {
+// findUpcomingVD 比對前方 1500m 內最近的同向 VD 車輛偵測器（優先主線 DetectionType==1，含道路等級與 45m 橫向距離過濾），獨立寫入 LiveMapDataSP.VD* 欄位。
+func (e *Engine) findUpcomingVD(samples []pathSample, vdList []types.VDReading, curWay *types.Way, out *types.LiveMapDataSP) {
 	if len(samples) < 2 {
 		return
 	}
@@ -1100,6 +1168,9 @@ func (e *Engine) findUpcomingVD(samples []pathSample, vdList []types.VDReading, 
 		if vd.Lat == 0 && vd.Lon == 0 {
 			continue
 		}
+		if !allowSensorOnWay(vd.RoadClass, vd.RoadName, curWay) {
+			continue
+		}
 		dirBrng, hasDir := cardinalToBearing(vd.Bearing)
 		if !hasDir {
 			dirBrng, hasDir = cardinalToBearing(vd.RoadDirection)
@@ -1108,15 +1179,15 @@ func (e *Engine) findUpcomingVD(samples []pathSample, vdList []types.VDReading, 
 		for j := 1; j < len(samples); j++ {
 			sA := samples[j-1]
 			sB := samples[j]
-			if sA.distM > 1500.0 {
+			if sA.distM > cmsVDMaxLookaheadM {
 				break
 			}
 			latDist, segT, segLen := geo.ProjectPointToSegmentM(vd.Lat, vd.Lon, sA.lat, sA.lon, sB.lat, sB.lon)
-			if latDist > 120.0 {
+			if latDist > trafficMaxLatDistM {
 				continue
 			}
 			alongDist := sA.distM + segT*segLen
-			if alongDist < 0 || alongDist > 1500.0 {
+			if alongDist < 0 || alongDist > cmsVDMaxLookaheadM {
 				continue
 			}
 			if !vd.BiDirectional && hasDir {
