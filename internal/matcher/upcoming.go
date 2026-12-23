@@ -590,9 +590,10 @@ func (e *Engine) computeRoadPath(backSamples, fwdSamples []pathSample, speedMPS 
 		northM := (lat - originLat) * metersPerDeg
 		eastM := (lon - originLon) * metersPerDeg * cosLat
 
-		// 旋轉至車體座標系：x 前正、y 左正（同 openpilot modelV2.position）
+		// 旋轉至車體座標系：x 前正、y 右正（同 openpilot modelV2.position）
 		x := eastM*sinH + northM*cosH
-		y := -eastM*cosH + northM*sinH
+		y := eastM*cosH - northM*sinH
+
 
 		k := 0.0
 		if len(cps) > 0 {
