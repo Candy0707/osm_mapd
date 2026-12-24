@@ -150,6 +150,7 @@ type TrafficIncident struct {
 	FreewayID    string    `json:"freeway_id,omitempty"`    // 國道編號（1~10, N1H, N3K, N3A, N3N）
 	ExpresswayID string    `json:"expressway_id,omitempty"` // 快速公路編號（62~88）
 	DirectionID  int       `json:"direction_id,omitempty"`  // 行車方向（1=東, 2=西, 3=南, 4=北, 5=橫向, 6=縱向）
+	FromMilepost float64   `json:"from_milepost,omitempty"` // 起點里程 (m，無經緯度時由 CMS/VD 里程樁索引內插座標)
 	Lat          float64   `json:"lat"`                     // 緯度（0 表示無座標，改以道路編號+方向比對）
 	Lon          float64   `json:"lon"`                     // 經度
 	UpdatedAt    time.Time `json:"updated_at"`              // 資料更新時間

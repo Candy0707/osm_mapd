@@ -298,8 +298,13 @@ func (p *TISV1MinIncidentProvider) Fetch(ctx context.Context, client *http.Clien
 			}
 			dirID, _ := strconv.Atoi(strings.TrimSpace(inc.DirectionID))
 
-			// 既無經緯度也無國道/快速公路編號，無法定位則略過
-			if !hasCoord && fw == "" && exp == "" {
+			fromMP, errMP := strconv.ParseFloat(strings.TrimSpace(inc.FromMilepost), 64)
+			if errMP != nil || fromMP < 0 {
+				fromMP = 0
+			}
+
+			// 既無經緯度也無可定位的里程樁+國道/快速公路編號，略過
+			if !hasCoord && (fromMP <= 0 || (fw == "" && exp == "")) {
 				continue
 			}
 
@@ -327,8 +332,8 @@ func (p *TISV1MinIncidentProvider) Fetch(ctx context.Context, client *http.Clien
 
 			desc := strings.TrimSpace(inc.IncLocation)
 			if desc == "" {
-				if mp, err := strconv.ParseFloat(strings.TrimSpace(inc.FromMilepost), 64); err == nil && mp > 0 {
-					desc = fmt.Sprintf("%s %.1fK %s", roadName, mp/1000.0, cat)
+				if fromMP > 0 {
+					desc = fmt.Sprintf("%s %.1fK %s", roadName, fromMP/1000.0, cat)
 				} else {
 					desc = cat
 				}
@@ -343,6 +348,7 @@ func (p *TISV1MinIncidentProvider) Fetch(ctx context.Context, client *http.Clien
 				FreewayID:    fw,
 				ExpresswayID: exp,
 				DirectionID:  dirID,
+				FromMilepost: fromMP,
 				Lat:          lat,
 				Lon:          lon,
 				UpdatedAt:    now,

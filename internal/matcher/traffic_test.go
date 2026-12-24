@@ -184,6 +184,22 @@ func TestTrafficIncidentNoFalsePositiveCrossFreewayCorridorRangeAndDirection(t *
 			t.Fatalf("對向（南向）事件不應於北向行駛時觸發")
 		}
 	})
+
+	t.Run("無座標且尚未內插出里程樁座標之事件不應整路亮燈", func(t *testing.T) {
+		inc := types.TrafficIncident{
+			Source:       "tw_freeway_1968_1min",
+			Category:     "機動開放路肩事件",
+			RoadName:     "國道1號 南向",
+			FreewayID:    "1",
+			DirectionID:  3,
+			FromMilepost: 91590,
+		}
+		var out types.LiveMapDataSP
+		e.findUpcomingTrafficIncident(samples, []types.TrafficIncident{inc}, fwy1, 180, &out)
+		if out.TrafficIncidentAheadValid {
+			t.Fatalf("無座標事件不應沿整條國道持續觸發")
+		}
+	})
 }
 
 func TestTrafficIncidentNoFalseNegative(t *testing.T) {
@@ -307,20 +323,7 @@ func TestTrafficIncidentNoFalseNegative(t *testing.T) {
 			wantDist: 250,
 			tolM:     3.0,
 		},
-		{
-			name: "國1無座標備援仍可命中",
-			way:  fwy1,
-			inc: types.TrafficIncident{
-				Source:      "tw_freeway_1968_1min",
-				Category:    "事故",
-				RoadName:    "國道1號 北向",
-				Description: "355K 事故",
-				FreewayID:   "1",
-				DirectionID: 4,
-			},
-			wantDist: 0,
-			tolM:     0.1,
-		},
+
 	}
 
 	for _, tc := range cases {

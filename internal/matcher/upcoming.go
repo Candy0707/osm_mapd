@@ -1068,15 +1068,11 @@ func (e *Engine) findUpcomingTrafficIncident(
 	}
 	bestDist := math.MaxFloat64
 	var bestInc *types.TrafficIncident
-	var fallbackRoadInc *types.TrafficIncident
 
 	for i := range incidents {
 		inc := &incidents[i]
-		// 無經緯度的 1min_incident 事件：以 freewayId/expresswayId + directionId 比對目前道路
+		// 若仍無經緯度（里程樁索引尚未建立或無對應區間），略過以免整條國道持續誤亮
 		if inc.Lat == 0 && inc.Lon == 0 {
-			if fallbackRoadInc == nil && matches1968RoadAndDirection(inc, curWay, headingDeg) {
-				fallbackRoadInc = inc
-			}
 			continue
 		}
 		if !allowIncidentOnWay(inc, curWay, headingDeg) {
@@ -1114,11 +1110,6 @@ func (e *Engine) findUpcomingTrafficIncident(
 		out.TrafficIncidentAheadDistance = float32(bestDist)
 		out.TrafficIncidentAheadType = bestInc.Category
 		out.TrafficIncidentAheadDescription = bestInc.Description
-	} else if fallbackRoadInc != nil {
-		out.TrafficIncidentAheadValid = true
-		out.TrafficIncidentAheadDistance = 0
-		out.TrafficIncidentAheadType = fallbackRoadInc.Category
-		out.TrafficIncidentAheadDescription = fallbackRoadInc.Description
 	}
 }
 

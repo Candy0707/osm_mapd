@@ -2,6 +2,7 @@
 // 本模組採單執行緒幀調度輪詢（無獨立背景執行緒、無 Mutex 鎖）：
 // 由主迴圈依固定幀距呼叫 Step(ctx)，每次輪詢 1 個公開來源並分別快取：
 //   - Incidents（警廣 PBS、高公局 LiveEvents.xml、1min_incident_data_1968.xml；已移除無座標的 News.xml）
+//   - Sections（高公局每日更新 Section.xml + SectionShape.xml，供無座標事件沿真實折線內插里程座標）
 //   - CMS（高公局 CMS.xml + CMSLive.xml）
 //   - VD（高公局 VD.xml + VDLive.xml）
 // Author: Candy
@@ -23,8 +24,9 @@ type Provider interface {
 }
 
 type stepFunc struct {
-	name string
-	run  func(ctx context.Context, client *http.Client) error
+	name    string
+	timeout time.Duration
+	run     func(ctx context.Context, client *http.Client) error
 }
 
 // Manager 管理公開路況事件、獨立 CMS 看板與獨立 VD 車流的幀調度輪詢與 TTL 快取（單執行緒無鎖）。
@@ -35,15 +37,17 @@ type Manager struct {
 	byProvider map[string][]types.TrafficIncident
 	cmsCache   []types.CMSMessage
 	vdCache    []types.VDReading
+	sections   *sectionIndex
+	mileposts  *milepostIndex
 	lastSync   time.Time
 }
 
-// NewManager 建立即時路況管理器（預設載入台灣免金鑰警廣雙來源 + 高公局 1968 LiveEvents / 1min + 獨立 CMS + 獨立 VD）。
+// NewManager 建立即時路況管理器（預設載入台灣免金鑰警廣雙來源 + 高公局 1968 LiveEvents / 1min + 每日路段折線 + 獨立 CMS + 獨立 VD）。
 func NewManager(providers ...Provider) *Manager {
 	m := &Manager{
 		byProvider: make(map[string][]types.TrafficIncident),
 		client: &http.Client{
-			Timeout: 4 * time.Second,
+			Timeout: 12 * time.Second,
 		},
 	}
 
@@ -56,7 +60,8 @@ func NewManager(providers ...Provider) *Manager {
 		for _, p := range providers {
 			prov := p
 			m.steps = append(m.steps, stepFunc{
-				name: prov.Name(),
+				name:    prov.Name(),
+				timeout: 4 * time.Second,
 				run: func(ctx context.Context, client *http.Client) error {
 					items, err := prov.Fetch(ctx, client)
 					if err != nil {
@@ -68,28 +73,46 @@ func NewManager(providers ...Provider) *Manager {
 			})
 		}
 
+		sectionProv := NewTISVSectionProvider()
+		m.steps = append(m.steps, stepFunc{
+			name:    sectionProv.Name(),
+			timeout: 12 * time.Second, // 每日僅抓一次（SectionShape.xml 約 1.3 MB），命中快取時 0 ms
+			run: func(ctx context.Context, client *http.Client) error {
+				idx, err := sectionProv.FetchSectionIndex(ctx, client)
+				if err != nil {
+					return err
+				}
+				m.sections = idx
+				return nil
+			},
+		})
+
 		cmsProv := NewTISVFreewayCMSProvider()
 		m.steps = append(m.steps, stepFunc{
-			name: cmsProv.Name(),
+			name:    cmsProv.Name(),
+			timeout: 4 * time.Second,
 			run: func(ctx context.Context, client *http.Client) error {
 				items, err := cmsProv.FetchCMS(ctx, client)
 				if err != nil {
 					return err
 				}
 				m.cmsCache = items
+				m.mileposts = newMilepostIndex(m.cmsCache, m.vdCache)
 				return nil
 			},
 		})
 
 		vdProv := NewTISVFreewayVDProvider()
 		m.steps = append(m.steps, stepFunc{
-			name: vdProv.Name(),
+			name:    vdProv.Name(),
+			timeout: 4 * time.Second,
 			run: func(ctx context.Context, client *http.Client) error {
 				items, err := vdProv.FetchVD(ctx, client)
 				if err != nil {
 					return err
 				}
 				m.vdCache = items
+				m.mileposts = newMilepostIndex(m.cmsCache, m.vdCache)
 				return nil
 			},
 		})
@@ -99,7 +122,8 @@ func NewManager(providers ...Provider) *Manager {
 	for _, p := range providers {
 		prov := p
 		m.steps = append(m.steps, stepFunc{
-			name: prov.Name(),
+			name:    prov.Name(),
+			timeout: 4 * time.Second,
 			run: func(ctx context.Context, client *http.Client) error {
 				items, err := prov.Fetch(ctx, client)
 				if err != nil {
@@ -121,7 +145,11 @@ func (m *Manager) Step(ctx context.Context) {
 	st := m.steps[m.nextIdx]
 	m.nextIdx = (m.nextIdx + 1) % len(m.steps)
 
-	pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	timeout := st.timeout
+	if timeout <= 0 {
+		timeout = 4 * time.Second
+	}
+	pCtx, cancel := context.WithTimeout(ctx, timeout)
 	err := st.run(pCtx, m.client)
 	cancel()
 	if err != nil {
@@ -129,6 +157,27 @@ func (m *Manager) Step(ctx context.Context) {
 		return
 	}
 	m.lastSync = time.Now()
+}
+
+// resolveMilepost 依優先序將里程轉換為真實座標：
+//  1. 高公局 Section.xml + SectionShape.xml 折線弧長精準內插（含 300 m 微縫隙貼齊）
+//  2. CMS / VD 里程樁線性內插備援（涵蓋省道快速公路及缺幾何路段）
+//  3. SectionShape 端點 2 km 貼齊備援（CMS / VD 尚未載入時）
+func (m *Manager) resolveMilepost(freewayID, expresswayID string, dirID int, mileM float64) (lat, lon float64, ok bool) {
+	if m.sections != nil {
+		if lat, lon, ok := m.sections.Resolve(freewayID, expresswayID, dirID, mileM, maxSectionTinyGapM); ok {
+			return lat, lon, true
+		}
+	}
+	if m.mileposts != nil {
+		if lat, lon, ok := m.mileposts.Resolve(freewayID, expresswayID, dirID, mileM); ok {
+			return lat, lon, true
+		}
+	}
+	if m.sections != nil {
+		return m.sections.Resolve(freewayID, expresswayID, dirID, mileM, maxSectionEndpointSnapM)
+	}
+	return 0, 0, false
 }
 
 // Snapshot 回傳所有尚未過期（TTL 內）的即時路況事件列表。
@@ -141,6 +190,12 @@ func (m *Manager) Snapshot() []types.TrafficIncident {
 	for _, list := range m.byProvider {
 		for _, inc := range list {
 			if now.Before(inc.ExpiresAt) {
+				if inc.Lat == 0 && inc.Lon == 0 && inc.FromMilepost > 0 {
+					if lat, lon, ok := m.resolveMilepost(inc.FreewayID, inc.ExpresswayID, inc.DirectionID, inc.FromMilepost); ok {
+						inc.Lat = lat
+						inc.Lon = lon
+					}
+				}
 				active = append(active, inc)
 			}
 		}
