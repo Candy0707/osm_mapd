@@ -211,6 +211,11 @@ def main() -> None:
       "--regions-config", str(MODULE_ROOT / "config" / "regions.json"),
     ]
   )
+  # on idle cores automatically
+  total_cpus = os.cpu_count()
+  all_cores = set(range(total_cpus))
+  if all_cores:
+    os.sched_setaffinity(proc.pid, all_cores)
 
   def _shutdown(_signum: int, _frame: Any) -> None:
     proc.terminate()
