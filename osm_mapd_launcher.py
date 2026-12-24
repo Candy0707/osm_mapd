@@ -28,11 +28,12 @@ from typing import Any
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.params import Params
+from openpilot.common.hardware.hw import Paths
 
 SOCKET_PATH = "/dev/shm/osm_mapd_cereal.sock"
-DATA_DIR = Path("/data/media/0/osm_mapd")
 MODULE_ROOT = Path(__file__).resolve().parent
-BIN_DIR = MODULE_ROOT / "bin"
+DATA_DIR = Path(Paths.mapd_root()) / "offline"
+BIN_DIR = DATA_DIR / "bin"
 
 
 def resolve_binary_path() -> Path:
@@ -211,11 +212,14 @@ def main() -> None:
       "--regions-config", str(MODULE_ROOT / "config" / "regions.json"),
     ]
   )
-  # on idle cores automatically
-  total_cpus = os.cpu_count()
-  all_cores = set(range(total_cpus))
-  if all_cores:
-    os.sched_setaffinity(proc.pid, all_cores)
+  # 在 C3/C3X (SD845 8核) 上優先限定在小核 (0~3)，避免搶控制迴圈的大核 (4~7)
+  try:
+    total_cpus = os.cpu_count()
+    if total_cpus:
+      bg_cores = set(range(min(4, total_cpus)))
+      os.sched_setaffinity(proc.pid, bg_cores)
+  except (AttributeError, OSError):
+    pass
 
   def _shutdown(_signum: int, _frame: Any) -> None:
     proc.terminate()
