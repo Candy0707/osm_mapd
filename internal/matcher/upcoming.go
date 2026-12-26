@@ -64,11 +64,11 @@ func (e *Engine) EvaluateWithTraffic(gps types.GPSLocationIns, snap types.Traffi
 		out.SpeedLimit = match.Way.MaxSpeedMPS
 	}
 
-	// 2. 沿著匹配道路與相連的後續路段往前方展開至 lookaheadDistM (1200m)，並向後追溯 20m 供後 10m 曲率計算
-	backSamples := e.traceBackwardPath(match, tiles, curvBackTraceM)
+	// 2. 沿著匹配道路與相連的後續路段往前方展開至 lookaheadDistM (1200m)，並向後追溯至少 10m 且補足 3 個控制點
+	backSamples := e.traceBackwardPath(match, tiles, roadPathBackM, roadPathMinBackPts)
 	samples := e.traceUpcomingPath(match, tiles, &out)
 
-	// 3. 計算道路幾何與曲率陣列 roadPath（-10..200m 每 10m 一格共 22 格，車體座標系）
+	// 3. 計算道路幾何與曲率陣列 roadPath（原始節點 5m 合併 + 向心 Catmull-Rom 平滑曲線與解析曲率，車體座標系）
 	e.computeRoadPath(backSamples, samples, gps.Speed, &out)
 
 	// 4. 檢查前方紅綠燈與停止牌（比對節點 ID 與線段投影鄰近座標）
@@ -96,9 +96,9 @@ func (e *Engine) EvaluateWithTraffic(gps types.GPSLocationIns, snap types.Traffi
 	return out
 }
 
-// traceBackwardPath 從目前投影點沿反方向追溯最多 backDistM 公尺（含最多 2 段上游接續道路），
-// 回傳依 distM 遞增（由負至接近 0）排列的後方路徑點，使 -10m～0m 處也能計算完整 ±10m 弦長曲率。
-func (e *Engine) traceBackwardPath(match MatchResult, tiles []*tile.RoadTile, backDistM float64) []pathSample {
+// traceBackwardPath 從目前投影點沿反方向追溯至少 backDistM 公尺，且至少收集 minPoints 個相距 ≥5m 的控制點（含最多 4 段上游接續道路），
+// 回傳依 distM 遞增（由負至接近 0）排列的後方路徑點，供向心 Catmull-Rom 樣條計算起點切線與曲率。
+func (e *Engine) traceBackwardPath(match MatchResult, tiles []*tile.RoadTile, backDistM float64, minPoints int) []pathSample {
 	curWay := match.Way
 	if len(curWay.Nodes) < 2 {
 		return nil
@@ -122,18 +122,24 @@ func (e *Engine) traceBackwardPath(match MatchResult, tiles []*tile.RoadTile, ba
 
 	rev := make([]pathSample, 0, 12)
 	cumBack := 0.0
+	lastMergedBack := 0.0
+	mergedCount := 0
 	var backBearing float64
 	if nextIdx >= 0 && nextIdx < len(curWay.Nodes) {
 		backBearing = geo.BearingDeg(prevLat, prevLon, curWay.Nodes[nextIdx].Lat, curWay.Nodes[nextIdx].Lon)
 	}
 
-	for hop := 0; hop < 3 && cumBack < backDistM; hop++ {
+	for hop := 0; hop < 4 && (cumBack < backDistM || mergedCount < minPoints); hop++ {
 		for idx := nextIdx; idx >= 0 && idx < len(curWay.Nodes); idx += step {
 			nd := curWay.Nodes[idx]
 			d := geo.HaversineDistanceM(prevLat, prevLon, nd.Lat, nd.Lon)
 			if d > 0.2 {
 				backBearing = geo.BearingDeg(prevLat, prevLon, nd.Lat, nd.Lon)
 				cumBack += d
+				if cumBack-lastMergedBack >= roadPathMergeM {
+					lastMergedBack = cumBack
+					mergedCount++
+				}
 				rev = append(rev, pathSample{
 					lat:    nd.Lat,
 					lon:    nd.Lon,
@@ -143,11 +149,11 @@ func (e *Engine) traceBackwardPath(match MatchResult, tiles []*tile.RoadTile, ba
 				})
 				prevLat, prevLon = nd.Lat, nd.Lon
 			}
-			if cumBack >= backDistM {
+			if cumBack >= backDistM && mergedCount >= minPoints {
 				break
 			}
 		}
-		if cumBack >= backDistM {
+		if cumBack >= backDistM && mergedCount >= minPoints {
 			break
 		}
 		// 尋找上游相連道路（往反方向延伸，不限制單行道正向）
@@ -421,182 +427,35 @@ func findNextConnectedWay(
 	return bestWay, bestFwd, bestIdx
 }
 
-// 曲率重取樣與最大曲率視窗參數：
-// 沿路徑每 1m 線性內插取點，以前後各 10m（總跨距 20m）的三點計算有號 Menger 曲率；
-// 最大曲率視窗放寬為「後 10m ～ 前 100m」（[-10m, +100m]），並同步輸出最大曲率值與對應距離。
+// roadPath 樣條擬合與曲率計算參數：
+//   - 車後收集至少 10m（不足往後補足 3 個合併後控制點）
+//   - 車前收集 300m 內所有節點（不足往前補足 3 個合併後控制點，防高速長直路無點）
+//   - 相鄰 < 5m 緊鄰節點合併，避免 OSM 路口/號誌密集點造成樣條震盪
+//   - 以向心 Catmull-Rom (alpha=0.5) 擬合平滑曲線並以解析一/二階導數直接計算曲率，無大弦長提早 30~50m 洩漏
 const (
-	curvResampleM     = 1.0
-	curvChordMinM     = 20.0 // 低速半弦長下限（±20m）
-	curvChordMaxM     = 40.0 // 高速半弦長上限（±40m）
-	curvChordTimeSec  = 1.0  // 動態半弦長係數：clamp(speed * 1.0, 20, 40)
-	curvBackTraceM    = 65.0 // 後方追溯距離：10m(-10m格) + 10m(平滑半寬) + 40m(最大半弦長) + 5m(緩衝)
-	curvSmoothHalfM   = 10   // 移動平均半寬（總視窗 21 個 1m 樣本 = ±10m，消除相位跳動與單點折角）
-	roadPathStartM    = -10.0
-	roadPathStepM     = 10.0
-	roadPathNumPoints = 22 // -10m, 0m, 10m, ..., 200m
+	roadPathBackM       = 10.0  // 車後涵蓋距離 (m)
+	roadPathFwdM        = 300.0 // 車前涵蓋距離 (m)
+	roadPathMinBackPts  = 3     // 車後最少控制點數
+	roadPathMinFwdPts   = 3     // 車前最少控制點數
+	roadPathMergeM      = 5.0   // 緊鄰節點合併門檻 (m)
+	roadPathNearDistM   = 30.0  // 近處加密取樣範圍 (m)，確保 UI 貼齊畫面底部
+	roadPathNearStepM   = 3.0   // 近處取樣間距 (m)
+	roadPathFarStepM    = 8.0   // 遠處取樣間距 (m)
+	roadPathMaxCurv     = 0.2   // 曲率夾限 (1/m，對應最小半徑 5m)
 )
 
-// dynamicChordM 依車速計算動態半弦長：clamp(speed * 1.0, 20, 40) m。
-func dynamicChordM(speedMPS float64) float64 {
-	c := speedMPS * curvChordTimeSec
-	if c < curvChordMinM {
-		return curvChordMinM
-	}
-	if c > curvChordMaxM {
-		return curvChordMaxM
-	}
-	return c
+type carXY struct {
+	x float64 // 車頭前方為正 (m)
+	y float64 // 車身右側為正 (m，同 openpilot modelV2.position)
+	s float64 // 沿路有號弧長 (m，車後為負、車身為 0、車前為正)
 }
 
-type curvPoint struct {
-	distM float64
-	k     float64
-}
-
-// resampledCurvature 合併後方與前方路徑點，每 curvResampleM 公尺線性內插，並以前後各 chordM 公尺計算有號 Menger 曲率。
-func resampledCurvature(backSamples, fwdSamples []pathSample, chordM float64) []curvPoint {
-	merged := make([]pathSample, 0, len(backSamples)+len(fwdSamples))
-	merged = append(merged, backSamples...)
-	merged = append(merged, fwdSamples...)
-	if len(merged) < 2 {
-		return nil
-	}
-
-	minDist := merged[0].distM
-	if minDist < -curvBackTraceM {
-		minDist = -curvBackTraceM
-	}
-	maxDist := merged[len(merged)-1].distM
-	if maxDist > 550.0 {
-		maxDist = 550.0
-	}
-	// 對齊整數公尺刻度，確保 distM == 0 落在精確取樣點上
-	startM := math.Ceil(minDist)
-	endM := math.Floor(maxDist)
-	n := int((endM-startM)/curvResampleM) + 1
-	if n < 3 {
-		return nil
-	}
-
-	lat := make([]float64, n)
-	lon := make([]float64, n)
-	j := 0
-	for i := 0; i < n; i++ {
-		d := startM + float64(i)*curvResampleM
-		for j < len(merged)-2 && merged[j+1].distM < d {
-			j++
-		}
-		a, b := merged[j], merged[j+1]
-		t := 0.0
-		if b.distM > a.distM {
-			t = (d - a.distM) / (b.distM - a.distM)
-		}
-		if t < 0 {
-			t = 0
-		} else if t > 1 {
-			t = 1
-		}
-		lat[i] = a.lat + (b.lat-a.lat)*t
-		lon[i] = a.lon + (b.lon-a.lon)*t
-	}
-
-	h := int(math.Round(chordM / curvResampleM))
-	if h < 1 {
-		h = int(curvChordMinM / curvResampleM)
-	}
-	rawK := make([]float64, n)
-	for i := h; i < n-h; i++ {
-		rawK[i] = float64(geo.SignedMengerCurvature(lat[i-h], lon[i-h], lat[i], lon[i], lat[i+h], lon[i+h]))
-	}
-
-	// 對 1m 曲率陣列執行 ±curvSmoothHalfM（21m 視窗）移動平均平滑，抑制 OSM 折線單點突波並消除 10m 格線相位誤差
-	out := make([]curvPoint, n)
-	for i := 0; i < n; i++ {
-		lo := i - curvSmoothHalfM
-		if lo < 0 {
-			lo = 0
-		}
-		hi := i + curvSmoothHalfM
-		if hi >= n {
-			hi = n - 1
-		}
-		sum := 0.0
-		for m := lo; m <= hi; m++ {
-			sum += rawK[m]
-		}
-		out[i] = curvPoint{distM: startM + float64(i)*curvResampleM, k: sum / float64(hi-lo+1)}
-	}
-	return out
-}
-
-// interpCurvatureAt 在已按 distM 排序的 1m 重取樣曲率點中，線性內插距離 d 處的有號曲率。
-func interpCurvatureAt(cps []curvPoint, d float64) float64 {
-	n := len(cps)
-	if n == 0 || d < cps[0].distM || d > cps[n-1].distM {
-		return 0.0
-	}
-	// cps 為每 1m 均勻間距，可直接 O(1) 索引定位
-	f := (d - cps[0].distM) / curvResampleM
-	i := int(math.Floor(f))
-	if i < 0 {
-		return cps[0].k
-	}
-	if i >= n-1 {
-		return cps[n-1].k
-	}
-	t := f - float64(i)
-	return cps[i].k + (cps[i+1].k-cps[i].k)*t
-}
-
-// interpLatLonAt 在已按 distM 排序的展開路徑樣本中，線性內插指定弧長距離 d 處的經緯度。
-func interpLatLonAt(samples []pathSample, d float64) (float64, float64, bool) {
-	n := len(samples)
-	if n == 0 || d < samples[0].distM || d > samples[n-1].distM {
-		return 0, 0, false
-	}
-	if d == samples[0].distM {
-		return samples[0].lat, samples[0].lon, true
-	}
-	for j := 0; j < n-1; j++ {
-		a, b := samples[j], samples[j+1]
-		if d <= b.distM {
-			t := 0.0
-			if b.distM > a.distM {
-				t = (d - a.distM) / (b.distM - a.distM)
-			}
-			return a.lat + (b.lat-a.lat)*t, a.lon + (b.lon-a.lon)*t, true
-		}
-	}
-	return samples[n-1].lat, samples[n-1].lon, true
-}
-
-// computeRoadPath 計算 -10..200m 每 10m 一格（共 22 格）之車體座標系道路幾何與曲率陣列：
-//   - x: 車體縱向位置 (m，車頭為正)
-//   - y: 車體橫向位置 (m，左正右負，與 modelV2.position 同座標系)
-//   - c: 有號曲率 (1/m，左正右負；c[0] 即當前曲率)
-//   - t: 預估到達時間 (s)；靜止／極低速 (< 0.5 m/s) 時沿用當前速限換算（無速限則預設 10 m/s）
-func (e *Engine) computeRoadPath(backSamples, fwdSamples []pathSample, speedMPS float32, out *types.LiveMapDataSP) {
+// selectRoadPathControlPoints 以車身投影點 (s=0) 為錨點，
+// 分別向後取 >=10m（不足補滿 3 點）與向前取 300m 內（不足補滿 3 點）之原始 OSM 節點，並合併相距 <5m 的緊鄰點。
+func selectRoadPathControlPoints(backSamples, fwdSamples []pathSample) []carXY {
 	if len(fwdSamples) < 2 {
-		return
+		return nil
 	}
-	chordM := dynamicChordM(float64(speedMPS))
-	cps := resampledCurvature(backSamples, fwdSamples, chordM)
-
-	v := float64(speedMPS)
-	if v < 0.5 {
-		// 靜止或極低速時沿用當前道路速限（或預設 10 m/s）換算時間 t，避免除以零或時間塌縮
-		if out.SpeedLimitValid && out.SpeedLimit > 0.5 {
-			v = float64(out.SpeedLimit)
-		} else {
-			v = 10.0
-		}
-	}
-
-	// 合併後方追溯點與前方展開點，使 s = -10m 可直接內插並維持索引與 [-10, 0, 10, ..., 200] 嚴格對齊
-	merged := make([]pathSample, 0, len(backSamples)+len(fwdSamples))
-	merged = append(merged, backSamples...)
-	merged = append(merged, fwdSamples...)
-
 	originLat := fwdSamples[0].lat
 	originLon := fwdSamples[0].lon
 	headRad := fwdSamples[0].bearing * math.Pi / 180.0
@@ -605,49 +464,247 @@ func (e *Engine) computeRoadPath(backSamples, fwdSamples []pathSample, speedMPS 
 	cosLat := math.Cos(originLat * math.Pi / 180.0)
 	const metersPerDeg = 111320.0
 
-	xs := make([]float32, 0, roadPathNumPoints)
-	ys := make([]float32, 0, roadPathNumPoints)
-	cs := make([]float32, 0, roadPathNumPoints)
-	ts := make([]float32, 0, roadPathNumPoints)
-
-	for i := 0; i < roadPathNumPoints; i++ {
-		s := roadPathStartM + float64(i)*roadPathStepM
-		lat, lon, ok := interpLatLonAt(merged, s)
-		if !ok {
-			if s < 0 {
-				// 後方追溯不足 10m 時夾限至最早點，確保索引 0 仍固定對應 -10m、索引 1 對應 0m
-				lat, lon = merged[0].lat, merged[0].lon
-			} else {
-				break
-			}
-		}
+	toCarXY := func(lat, lon, distM float64) carXY {
 		northM := (lat - originLat) * metersPerDeg
 		eastM := (lon - originLon) * metersPerDeg * cosLat
-
-		// 旋轉至車體座標系：x 前正、y 右正（同 openpilot modelV2.position）
-		x := eastM*sinH + northM*cosH
-		y := eastM*cosH - northM*sinH
-
-
-		k := 0.0
-		if len(cps) > 0 {
-			k = interpCurvatureAt(cps, s)
+		return carXY{
+			x: eastM*sinH + northM*cosH,
+			y: eastM*cosH - northM*sinH,
+			s: distM,
 		}
-
-		xs = append(xs, float32(x))
-		ys = append(ys, float32(y))
-		cs = append(cs, float32(k))
-		ts = append(ts, float32(s/v))
 	}
 
-	if len(xs) > 0 {
-		out.RoadPath = types.RoadPath{
-			Valid: true,
-			X:     xs,
-			Y:     ys,
-			C:     cs,
-			T:     ts,
+	// 1. 向後挑選控制點（從最靠近車身往車後掃描，合併 <5m 緊鄰點）
+	backCtrl := make([]carXY, 0, 8)
+	lastBackDist := 0.0
+	for i := len(backSamples) - 1; i >= 0; i-- {
+		p := backSamples[i]
+		absD := -p.distM
+		if absD-lastBackDist < roadPathMergeM {
+			continue
 		}
+		backCtrl = append(backCtrl, toCarXY(p.lat, p.lon, p.distM))
+		lastBackDist = absD
+		if absD >= roadPathBackM && len(backCtrl) >= roadPathMinBackPts {
+			break
+		}
+	}
+	// 反轉為由遠到近（s 由小到大）
+	for i, j := 0, len(backCtrl)-1; i < j; i, j = i+1, j-1 {
+		backCtrl[i], backCtrl[j] = backCtrl[j], backCtrl[i]
+	}
+
+	// 2. 向前挑選控制點（300m 內全部收集，不足 3 點自動往後補足，合併 <5m 緊鄰點）
+	fwdCtrl := make([]carXY, 0, 32)
+	lastFwdDist := 0.0
+	for i := 1; i < len(fwdSamples); i++ {
+		p := fwdSamples[i]
+		if p.distM-lastFwdDist < roadPathMergeM {
+			continue
+		}
+		fwdCtrl = append(fwdCtrl, toCarXY(p.lat, p.lon, p.distM))
+		lastFwdDist = p.distM
+		if p.distM >= roadPathFwdM && len(fwdCtrl) >= roadPathMinFwdPts {
+			break
+		}
+	}
+	// 若道路極短（全部都在 5m 內），至少保留最末點避免無法建構路徑
+	if len(fwdCtrl) == 0 {
+		last := fwdSamples[len(fwdSamples)-1]
+		if last.distM > 0.5 {
+			fwdCtrl = append(fwdCtrl, toCarXY(last.lat, last.lon, last.distM))
+		}
+	}
+	if len(fwdCtrl) == 0 {
+		return nil
+	}
+
+	ctrl := make([]carXY, 0, len(backCtrl)+1+len(fwdCtrl))
+	ctrl = append(ctrl, backCtrl...)
+	ctrl = append(ctrl, carXY{x: 0, y: 0, s: 0})
+	ctrl = append(ctrl, fwdCtrl...)
+	return ctrl
+}
+
+// evalCentripetalCatmullRom 計算向心 Catmull-Rom (alpha=0.5) 樣條段 [p1, p2] 在參數 u∈[0,1] 處之位置與解析有號曲率。
+// 曲率符號與 openpilot 一致：左轉為正 (+)、右轉為負 (-)（因車體座標系為 x 前正、y 右正）。
+func evalCentripetalCatmullRom(p0, p1, p2, p3 carXY, u float64) (x, y, k float64) {
+	distAlpha := func(a, b carXY) float64 {
+		d := math.Hypot(b.x-a.x, b.y-a.y)
+		if d < 1e-6 {
+			d = 1e-6
+		}
+		return math.Sqrt(d) // alpha = 0.5
+	}
+
+	t0 := 0.0
+	t1 := t0 + distAlpha(p0, p1)
+	t2 := t1 + distAlpha(p1, p2)
+	t3 := t2 + distAlpha(p2, p3)
+	t := t1 + u*(t2-t1)
+
+	inv10 := 1.0 / (t1 - t0)
+	inv21 := 1.0 / (t2 - t1)
+	inv32 := 1.0 / (t3 - t2)
+	inv20 := 1.0 / (t2 - t0)
+	inv31 := 1.0 / (t3 - t1)
+
+	w10 := (t - t0) * inv10
+	a1x := p0.x*(1-w10) + p1.x*w10
+	a1y := p0.y*(1-w10) + p1.y*w10
+	a1px := (p1.x - p0.x) * inv10
+	a1py := (p1.y - p0.y) * inv10
+
+	w21 := (t - t1) * inv21
+	a2x := p1.x*(1-w21) + p2.x*w21
+	a2y := p1.y*(1-w21) + p2.y*w21
+	a2px := (p2.x - p1.x) * inv21
+	a2py := (p2.y - p1.y) * inv21
+
+	w32 := (t - t2) * inv32
+	a3x := p2.x*(1-w32) + p3.x*w32
+	a3y := p2.y*(1-w32) + p3.y*w32
+	a3px := (p3.x - p2.x) * inv32
+	a3py := (p3.y - p2.y) * inv32
+
+	w20 := (t - t0) * inv20
+	b1x := a1x*(1-w20) + a2x*w20
+	b1y := a1y*(1-w20) + a2y*w20
+	b1px := (a2x-a1x)*inv20 + (1-w20)*a1px + w20*a2px
+	b1py := (a2y-a1y)*inv20 + (1-w20)*a1py + w20*a2py
+	b1ppx := 2.0 * (a2px - a1px) * inv20
+	b1ppy := 2.0 * (a2py - a1py) * inv20
+
+	w31 := (t - t1) * inv31
+	b2x := a2x*(1-w31) + a3x*w31
+	b2y := a2y*(1-w31) + a3y*w31
+	b2px := (a3x-a2x)*inv31 + (1-w31)*a2px + w31*a3px
+	b2py := (a3y-a2y)*inv31 + (1-w31)*a2py + w31*a3py
+	b2ppx := 2.0 * (a3px - a2px) * inv31
+	b2ppy := 2.0 * (a3py - a2py) * inv31
+
+	cx := b1x*(1-w21) + b2x*w21
+	cy := b1y*(1-w21) + b2y*w21
+	cpx := (b2x-b1x)*inv21 + (1-w21)*b1px + w21*b2px
+	cpy := (b2y-b1y)*inv21 + (1-w21)*b1py + w21*b2py
+	cppx := 2.0*(b2px-b1px)*inv21 + (1-w21)*b1ppx + w21*b2ppx
+	cppy := 2.0*(b2py-b1py)*inv21 + (1-w21)*b1ppy + w21*b2ppy
+
+	speedSq := cpx*cpx + cpy*cpy
+	if speedSq < 1e-12 {
+		return cx, cy, 0.0
+	}
+	k = -(cpx*cppy - cpy*cppx) / (speedSq * math.Sqrt(speedSq))
+	if k > roadPathMaxCurv {
+		k = roadPathMaxCurv
+	} else if k < -roadPathMaxCurv {
+		k = -roadPathMaxCurv
+	}
+	return cx, cy, k
+}
+
+// computeRoadPath 依車後 >=10m（至少 3 點）與車前 300m（至少 3 點）合併 5m 後之原始節點，
+// 以向心 Catmull-Rom (alpha=0.5) 擬合平滑曲線並輸出車體座標系之 (x, y, c, t)：
+//   - x: 車體縱向位置 (m，車頭為正)
+//   - y: 車體橫向位置 (m，車右為正，同 openpilot modelV2.position)
+//   - c: 有號解析曲率 (1/m，左正右負)
+//   - t: 預估到達時間 (s = 沿路弧長 / 車速；靜止時沿用速限或預設 10 m/s)
+func (e *Engine) computeRoadPath(backSamples, fwdSamples []pathSample, speedMPS float32, out *types.LiveMapDataSP) {
+	ctrl := selectRoadPathControlPoints(backSamples, fwdSamples)
+	n := len(ctrl)
+	if n < 2 {
+		return
+	}
+
+	v := float64(speedMPS)
+	if v < 0.5 {
+		if out.SpeedLimitValid && out.SpeedLimit > 0.5 {
+			v = float64(out.SpeedLimit)
+		} else {
+			v = 10.0
+		}
+	}
+
+	getCtrl := func(idx int) carXY {
+		if idx < 0 {
+			return carXY{x: 2*ctrl[0].x - ctrl[1].x, y: 2*ctrl[0].y - ctrl[1].y, s: 2*ctrl[0].s - ctrl[1].s}
+		}
+		if idx >= n {
+			return carXY{x: 2*ctrl[n-1].x - ctrl[n-2].x, y: 2*ctrl[n-1].y - ctrl[n-2].y, s: 2*ctrl[n-1].s - ctrl[n-2].s}
+		}
+		return ctrl[idx]
+	}
+
+	xs := make([]float32, 0, 64)
+	ys := make([]float32, 0, 64)
+	cs := make([]float64, 0, 64)
+	ts := make([]float32, 0, 64)
+
+	for i := 0; i < n-1; i++ {
+		p0 := getCtrl(i - 1)
+		p1 := ctrl[i]
+		p2 := ctrl[i+1]
+		p3 := getCtrl(i + 2)
+
+		// 僅輸出車後 -10m 至車前 300m 區間（外側控制點仍保留供樣條切線計算）
+		if p2.s < -roadPathBackM {
+			continue
+		}
+		if p1.s > roadPathFwdM {
+			break
+		}
+
+		segLen := math.Hypot(p2.x-p1.x, p2.y-p1.y)
+		stepM := roadPathFarStepM
+		if p1.s < roadPathNearDistM {
+			stepM = roadPathNearStepM
+		}
+		steps := int(math.Ceil(segLen / stepM))
+		if steps < 1 {
+			steps = 1
+		}
+
+		startStep := 0
+		if len(xs) > 0 {
+			startStep = 1 // 避免相鄰樣條段接點重複
+		}
+		for j := startStep; j <= steps; j++ {
+			u := float64(j) / float64(steps)
+			s := p1.s + u*(p2.s-p1.s)
+			if s < -roadPathBackM {
+				continue
+			}
+			if s > roadPathFwdM && len(xs) > 0 {
+				break
+			}
+			x, y, k := evalCentripetalCatmullRom(p0, p1, p2, p3, u)
+			xs = append(xs, float32(x))
+			ys = append(ys, float32(y))
+			cs = append(cs, k)
+			ts = append(ts, float32(s/v))
+		}
+	}
+
+	if len(xs) == 0 {
+		return
+	}
+
+	// 輕量 3 點 [0.25, 0.5, 0.25] 濾除 Catmull-Rom C1 節點處之單點微跳階，不造成長距離提前洩漏
+	csOut := make([]float32, len(cs))
+	for i := range cs {
+		if i > 0 && i < len(cs)-1 {
+			csOut[i] = float32(0.25*cs[i-1] + 0.5*cs[i] + 0.25*cs[i+1])
+		} else {
+			csOut[i] = float32(cs[i])
+		}
+	}
+
+	out.RoadPath = types.RoadPath{
+		Valid: true,
+		X:     xs,
+		Y:     ys,
+		C:     csOut,
+		T:     ts,
 	}
 }
 
