@@ -1,5 +1,5 @@
 # 每週自動建置全球分區 OSM 離線圖資並發佈至 GitHub Releases (maps-latest)
-# 專為台灣本地自架 Runner（self-hosted）設計：可全部下載編譯所有區域並直接抓取內政部 20m DTM 高程
+# 產物命名對齊原版 OSM 區域代碼（roads_TW.tar.gz、ground_TW.tar.gz、roads_JP.tar.gz 等）
 # Author: Candy
 name: Build Weekly OSM Regional Maps
 
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       region:
-        description: "指定單一分區 ID（留空或填 all 建置所有啟用分區）"
+        description: "指定單一分區代碼（如 TW、JP、US-CA；留空或填 all 建置所有啟用分區）"
         required: false
         default: "all"
 
@@ -34,7 +34,7 @@ jobs:
           items = [
             {"id": r["id"], "pbf_url": r["pbf_url"], "unit": r.get("default_speed_unit", "kmh")}
             for r in cfg["regions"]
-            if r.get("enabled", True) and (target in ("", "all") or r["id"] == target)
+            if r.get("enabled", True) and (target in ("", "all") or r["id"].upper() == target.upper())
           ]
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
             out.write(f"matrix={json.dumps({'include': items})}\n")
@@ -70,8 +70,8 @@ jobs:
             --region "${{ matrix.id }}" \
             --unit "${{ matrix.unit }}" \
             --out-dir dist_roads
-      - name: 台灣：建置 TWRD 單檔（tw_roads.bin.gz）+ 直接下載內政部 20m DTM（tw_roads_ground.bin.gz）並併入封包
-        if: matrix.id == 'asia/taiwan'
+      - name: 台灣：建置 TWRD 道路單檔（roads_TW.tar.gz）與獨立 20m DTM 高程包（ground_TW.tar.gz）
+        if: matrix.id == 'TW'
         run: |
           DTM_CACHE="${HOME}/.cache/osm_mapd/dtm_cache"
           mkdir -p "$DTM_CACHE"
@@ -82,17 +82,19 @@ jobs:
             --roads dist_roads/tiles/tw_roads.bin.gz \
             --download \
             --cache "$DTM_CACHE" \
-            --out dist_roads/tiles/tw_roads_ground.bin.gz
-          ls -lh dist_roads/tiles/tw_roads.bin.gz dist_roads/tiles/tw_roads_ground.bin.gz
-          cp dist_roads/tiles/tw_roads_ground.bin.gz dist_roads/tw_roads_ground.bin.gz
+            --out dist_roads/tw_roads_ground.bin.gz
+          ls -lh dist_roads/tiles/tw_roads.bin.gz dist_roads/tw_roads_ground.bin.gz
           .venv/bin/python - << 'EOF'
           import glob, os, tarfile
-          tars = glob.glob("dist_roads/roads_*.tar.gz")
-          assert len(tars) == 1, tars
-          with tarfile.open(tars[0], "w:gz") as tar:
+          roads_tar = "dist_roads/roads_TW.tar.gz"
+          with tarfile.open(roads_tar, "w:gz") as tar:
             for f in sorted(glob.glob("dist_roads/tiles/*.gz")):
               tar.add(f, arcname=os.path.basename(f))
-          print("打包", tars[0], os.path.getsize(tars[0]))
+          ground_tar = "dist_roads/ground_TW.tar.gz"
+          with tarfile.open(ground_tar, "w:gz") as tar:
+            tar.add("dist_roads/tw_roads_ground.bin.gz", arcname="tw_roads_ground.bin.gz")
+          print("打包", roads_tar, os.path.getsize(roads_tar))
+          print("打包", ground_tar, os.path.getsize(ground_tar))
           EOF
       - name: 清理暫存 PBF 釋放本地磁碟空間
         if: always()
@@ -103,6 +105,7 @@ jobs:
           name: roads-${{ strategy.job-index }}
           path: |
             dist_roads/roads_*.tar.gz
+            dist_roads/ground_*.tar.gz
             dist_roads/tw_roads_ground.bin.gz
 
   publish-release:
@@ -121,14 +124,24 @@ jobs:
       - name: 確認至少有一個分區產物
         run: |
           ls -lh release_assets/roads_*.tar.gz
-      - name: 產生 manifest.json 與 SHA256
+      - name: 產生 manifest.json 與 ground-manifest.json（含 Commit 與 SHA256）
         run: |
           python3 scripts/generate_manifest.py \
             --artifacts-dir release_assets \
             --prefix "roads_" \
             --repo "${{ github.repository }}" \
             --release-tag "maps-latest" \
+            --regions-config config/regions.json \
+            --commit "${{ github.sha }}" \
             --output release_assets/manifest.json
+          python3 scripts/generate_manifest.py \
+            --artifacts-dir release_assets \
+            --prefix "ground_" \
+            --repo "${{ github.repository }}" \
+            --release-tag "maps-latest" \
+            --regions-config config/regions.json \
+            --commit "${{ github.sha }}" \
+            --output release_assets/ground-manifest.json
       - name: 發佈至 GitHub Releases (maps-latest)
         uses: softprops/action-gh-release@v2
         with:
@@ -136,8 +149,10 @@ jobs:
           make_latest: false
           fail_on_unmatched_files: false
           name: "CandyPilot OSM Regional Maps (Latest)"
-          body: "每週自動建置之全球分區 OSM 圖資（含路名、速限、下個速限、曲率、紅綠燈、停止牌與台灣 20m DTM 地面高程）。Author: Candy"
+          body: "每週自動建置之全球分區 OSM 圖資與獨立高程檔（對齊原版 OSM 區域代碼，含路名、速限、下個速限、曲率、紅綠燈、停止牌與台灣 20m DTM 地面高程）。Author: Candy"
           files: |
             release_assets/roads_*.tar.gz
+            release_assets/ground_*.tar.gz
             release_assets/tw_roads_ground.bin.gz
             release_assets/manifest.json
+            release_assets/ground-manifest.json

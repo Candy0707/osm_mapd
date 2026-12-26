@@ -152,9 +152,14 @@ func Open(gzPath string) (*File, error) {
 		return nil, err
 	}
 	f.closer = closer
-	gp := filepath.Join(filepath.Dir(gzPath), "tw_roads_ground.bin.gz")
-	if g, err := loadGround(gp, f); err == nil {
-		f.ground = g
+	for _, gp := range []string{
+		filepath.Join(filepath.Dir(filepath.Dir(gzPath)), "ground", "tw_roads_ground.bin.gz"),
+		filepath.Join(filepath.Dir(gzPath), "tw_roads_ground.bin.gz"),
+	} {
+		if g, err := loadGround(gp, f); err == nil {
+			f.ground = g
+			break
+		}
 	}
 	return f, nil
 }

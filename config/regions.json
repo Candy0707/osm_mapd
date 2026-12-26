@@ -4,7 +4,7 @@
   "maintainer": "Candy",
   "regions": [
     {
-      "id": "asia/taiwan",
+      "id": "TW",
       "name": "Taiwan",
       "pbf_url": "https://download.geofabrik.de/asia/taiwan-latest.osm.pbf",
       "bbox": [21.8, 119.3, 25.4, 122.1],
@@ -14,7 +14,7 @@
       "enabled": true
     },
     {
-      "id": "asia/japan",
+      "id": "JP",
       "name": "Japan",
       "pbf_url": "https://download.geofabrik.de/asia/japan-latest.osm.pbf",
       "bbox": [24.0, 122.9, 45.6, 146.0],
@@ -24,7 +24,7 @@
       "enabled": true
     },
     {
-      "id": "asia/south-korea",
+      "id": "KR",
       "name": "South Korea",
       "pbf_url": "https://download.geofabrik.de/asia/south-korea-latest.osm.pbf",
       "bbox": [33.0, 124.5, 38.7, 131.0],
@@ -34,7 +34,7 @@
       "enabled": true
     },
     {
-      "id": "north-america/us-california",
+      "id": "US-CA",
       "name": "US - California",
       "pbf_url": "https://download.geofabrik.de/north-america/us/california-latest.osm.pbf",
       "bbox": [32.5, -124.5, 42.1, -114.1],
@@ -44,7 +44,7 @@
       "enabled": true
     },
     {
-      "id": "europe/germany",
+      "id": "DE",
       "name": "Germany",
       "pbf_url": "https://download.geofabrik.de/europe/germany-latest.osm.pbf",
       "bbox": [47.2, 5.8, 55.1, 15.1],
@@ -54,7 +54,7 @@
       "enabled": true
     },
     {
-      "id": "australia-oceania/australia",
+      "id": "AU",
       "name": "Australia",
       "pbf_url": "https://download.geofabrik.de/australia-oceania/australia-latest.osm.pbf",
       "bbox": [-43.7, 112.9, -10.0, 154.0],

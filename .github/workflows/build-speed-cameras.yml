@@ -1,4 +1,5 @@
 # 每日自動更新公開測速照相資料庫並發佈至 GitHub Releases (cameras-latest)
+# 產物命名對齊原版 OSM 區域代碼（cameras_TW.tar.gz、cameras_JP.tar.gz 等）
 # Author: Candy
 name: Build Daily Speed Cameras
 
@@ -9,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       region:
-        description: "指定分區 ID（預設 all）"
+        description: "指定分區代碼（如 TW、JP、US-CA；預設 all）"
         required: false
         default: "all"
 
@@ -30,13 +31,15 @@ jobs:
             --regions-config config/regions.json \
             --region "${{ github.event.inputs.region || 'all' }}" \
             --out-dir dist_cameras
-      - name: 產生 cameras-manifest.json 與 SHA256
+      - name: 產生 cameras-manifest.json（含 Commit 與 SHA256）
         run: |
           python3 scripts/generate_manifest.py \
             --artifacts-dir dist_cameras \
             --prefix "cameras_" \
             --repo "${{ github.repository }}" \
             --release-tag "cameras-latest" \
+            --regions-config config/regions.json \
+            --commit "${{ github.sha }}" \
             --output dist_cameras/cameras-manifest.json
       - name: 發佈至 GitHub Releases (cameras-latest)
         uses: softprops/action-gh-release@v2

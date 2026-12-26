@@ -1,5 +1,5 @@
 // Package updater 負責從 GitHub Releases 下載 manifest.json、比對版本與 SHA256，
-// 並以原子目錄切換方式安全更新每週 OSM 區域圖資與每日測速照相資料庫。
+// 並以原子目錄切換方式安全更新 OSM 區域圖資（roads）、地面高程（ground）與測速照相資料庫（cameras）。
 // Author: Candy
 package updater
 
@@ -20,21 +20,25 @@ import (
 	"time"
 )
 
-// ArtifactEntry 對應 manifest.json 中的單一區域圖資或測速包描述。
+// ArtifactEntry 對應 manifest.json 中的單一區域圖資、高程或測速包描述。
 type ArtifactEntry struct {
 	RegionID    string `json:"region_id"`
+	Name        string `json:"name,omitempty"`
 	Filename    string `json:"filename"`
 	DownloadURL string `json:"download_url"`
 	SHA256      string `json:"sha256"`
 	SizeBytes   int64  `json:"size_bytes"`
 	Version     string `json:"version"`
+	Commit      string `json:"commit,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
 }
 
-// Manifest 對應 GitHub Releases 上的 manifest.json / cameras-manifest.json。
+// Manifest 對應 GitHub Releases 上的 manifest.json / ground-manifest.json / cameras-manifest.json。
 type Manifest struct {
 	SchemaVersion int             `json:"schema_version"`
 	GeneratedAt   string          `json:"generated_at"`
 	ReleaseTag    string          `json:"release_tag"`
+	Commit        string          `json:"commit,omitempty"`
 	Artifacts     []ArtifactEntry `json:"artifacts"`
 }
 
@@ -42,7 +46,7 @@ type Manifest struct {
 type Updater struct {
 	GithubRepo  string
 	DataRootDir string // 預設 /data/osm_mapd
-	OnUpdated   func() // 更新成功後觸發 TileLoader.Invalidate()
+	OnUpdated   func() // 更新成功後觸發重載
 	client      *http.Client
 }
 
@@ -62,28 +66,64 @@ func NewUpdater(githubRepo, dataRootDir string, onUpdated func()) *Updater {
 	}
 }
 
-// SyncRegion 同時檢查並更新指定區域的每週 OSM 地圖與每日測速照相包。
-// 若兩者皆因離線或網路錯誤無法檢查，回傳非 nil 錯誤供主迴圈於短週期重試。
+func (u *Updater) manifestURLForKind(kind string) string {
+	switch kind {
+	case "roads":
+		return fmt.Sprintf("https://github.com/%s/releases/download/maps-latest/manifest.json", u.GithubRepo)
+	case "ground":
+		return fmt.Sprintf("https://github.com/%s/releases/download/maps-latest/ground-manifest.json", u.GithubRepo)
+	case "cameras":
+		return fmt.Sprintf("https://github.com/%s/releases/download/cameras-latest/cameras-manifest.json", u.GithubRepo)
+	default:
+		return ""
+	}
+}
+
+// SyncRegion 同時檢查並更新指定區域的 OSM 地圖、地面高程與測速照相包。
 func (u *Updater) SyncRegion(ctx context.Context, regionID string) error {
+	return u.SyncRegionWithProgress(ctx, regionID, nil)
+}
+
+// SyncRegionWithProgress 與 SyncRegion 相同，並於每個套件完成檢查/下載後呼叫 onProgress(done, total)。
+func (u *Updater) SyncRegionWithProgress(ctx context.Context, regionID string, onProgress func(done, total int)) error {
 	var updated bool
 	var roadsErr, camErr error
+	const totalSteps = 3
 
-	// 1. 檢查每週 OSM 地圖（Release Tag: maps-latest）
-	mapsManifestURL := fmt.Sprintf("https://github.com/%s/releases/download/maps-latest/manifest.json", u.GithubRepo)
-	if changed, err := u.syncArtifact(ctx, mapsManifestURL, regionID, "roads"); err != nil {
+	if onProgress != nil {
+		onProgress(0, totalSteps)
+	}
+
+	// 1. 檢查 OSM 地圖（roads）
+	if changed, err := u.syncArtifact(ctx, u.manifestURLForKind("roads"), regionID, "roads"); err != nil {
 		roadsErr = err
 		log.Printf("[updater] OSM 地圖檢查略過: %v", err)
 	} else if changed {
 		updated = true
 	}
+	if onProgress != nil {
+		onProgress(1, totalSteps)
+	}
 
-	// 2. 檢查每日測速照相（Release Tag: cameras-latest）
-	camManifestURL := fmt.Sprintf("https://github.com/%s/releases/download/cameras-latest/cameras-manifest.json", u.GithubRepo)
-	if changed, err := u.syncArtifact(ctx, camManifestURL, regionID, "cameras"); err != nil {
+	// 2. 檢查地面高程（ground，非台灣區域可能無 DTM 高程檔，查無時靜默略過）
+	if changed, err := u.syncArtifact(ctx, u.manifestURLForKind("ground"), regionID, "ground"); err != nil {
+		log.Printf("[updater] 地面高程檢查略過: %v", err)
+	} else if changed {
+		updated = true
+	}
+	if onProgress != nil {
+		onProgress(2, totalSteps)
+	}
+
+	// 3. 檢查測速照相（cameras）
+	if changed, err := u.syncArtifact(ctx, u.manifestURLForKind("cameras"), regionID, "cameras"); err != nil {
 		camErr = err
 		log.Printf("[updater] 測速照相檢查略過: %v", err)
 	} else if changed {
 		updated = true
+	}
+	if onProgress != nil {
+		onProgress(3, totalSteps)
 	}
 
 	if updated && u.OnUpdated != nil {
@@ -93,6 +133,62 @@ func (u *Updater) SyncRegion(ctx context.Context, regionID string) error {
 		return fmt.Errorf("roads: %v; cameras: %v", roadsErr, camErr)
 	}
 	return nil
+}
+
+// SyncKind 單獨檢查並更新指定類別（"roads" / "ground" / "cameras"）。
+func (u *Updater) SyncKind(ctx context.Context, regionID, kind string, onProgress func(done, total int)) error {
+	manifestURL := u.manifestURLForKind(kind)
+	if manifestURL == "" {
+		return fmt.Errorf("未知更新類別: %s", kind)
+	}
+	if onProgress != nil {
+		onProgress(0, 1)
+	}
+	changed, err := u.syncArtifact(ctx, manifestURL, regionID, kind)
+	if onProgress != nil {
+		onProgress(1, 1)
+	}
+	if changed && u.OnUpdated != nil {
+		u.OnUpdated()
+	}
+	return err
+}
+
+func hasNonHiddenFiles(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".") {
+			return true
+		}
+	}
+	return false
+}
+
+// matchRegionID 同時相容新版原版 OSM 代碼（TW/JP/KR/US-CA/DE/AU）與舊版階層代碼（asia/taiwan 等）。
+func matchRegionID(manifestID, wantID string) bool {
+	if strings.EqualFold(manifestID, wantID) {
+		return true
+	}
+	alias := map[string]string{
+		"asia/taiwan":                "TW",
+		"asia/japan":                 "JP",
+		"asia/south-korea":           "KR",
+		"north-america/us-california": "US-CA",
+		"europe/germany":             "DE",
+		"australia-oceania/australia": "AU",
+	}
+	mNorm := strings.ToUpper(strings.TrimSpace(manifestID))
+	if a, ok := alias[strings.ToLower(strings.TrimSpace(manifestID))]; ok {
+		mNorm = a
+	}
+	wNorm := strings.ToUpper(strings.TrimSpace(wantID))
+	if a, ok := alias[strings.ToLower(strings.TrimSpace(wantID))]; ok {
+		wNorm = a
+	}
+	return mNorm == wNorm
 }
 
 func (u *Updater) syncArtifact(ctx context.Context, manifestURL, regionID, kind string) (bool, error) {
@@ -116,7 +212,7 @@ func (u *Updater) syncArtifact(ctx context.Context, manifestURL, regionID, kind 
 
 	var target *ArtifactEntry
 	for i := range manifest.Artifacts {
-		if manifest.Artifacts[i].RegionID == regionID {
+		if matchRegionID(manifest.Artifacts[i].RegionID, regionID) {
 			target = &manifest.Artifacts[i]
 			break
 		}
@@ -125,11 +221,26 @@ func (u *Updater) syncArtifact(ctx context.Context, manifestURL, regionID, kind 
 		return false, fmt.Errorf("manifest 中找不到區域 %s", regionID)
 	}
 
-	// 比對本地已安裝版本之 SHA256
+	// 補齊預設 commit 與 updated_at（相容舊版 manifest）
+	if target.Commit == "" {
+		target.Commit = manifest.Commit
+	}
+	if target.UpdatedAt == "" {
+		target.UpdatedAt = manifest.GeneratedAt
+	}
+
+	// 比對本地已安裝版本之 SHA256（且確認目錄內仍有實際資料檔，避免單檔被刪除後誤判已最新）
 	activeDir := filepath.Join(u.DataRootDir, kind)
 	shaMarker := filepath.Join(activeDir, ".sha256")
 	if localSHA, err := os.ReadFile(shaMarker); err == nil {
-		if strings.TrimSpace(string(localSHA)) == strings.TrimSpace(target.SHA256) {
+		if strings.TrimSpace(string(localSHA)) == strings.TrimSpace(target.SHA256) && hasNonHiddenFiles(activeDir) {
+			// 若尚無 .meta.json，順手補寫供 UI 顯示 File Name / Commit / SHA256
+			metaPath := filepath.Join(activeDir, ".meta.json")
+			if _, statErr := os.Stat(metaPath); os.IsNotExist(statErr) {
+				if metaBytes, mErr := json.MarshalIndent(target, "", "  "); mErr == nil {
+					_ = os.WriteFile(metaPath, metaBytes, 0o644)
+				}
+			}
 			return false, nil // 已是最新版本
 		}
 	}
@@ -151,6 +262,9 @@ func (u *Updater) syncArtifact(ctx context.Context, manifestURL, regionID, kind 
 		return false, err
 	}
 	_ = os.WriteFile(filepath.Join(extractDir, ".sha256"), []byte(target.SHA256), 0o644)
+	if metaBytes, mErr := json.MarshalIndent(target, "", "  "); mErr == nil {
+		_ = os.WriteFile(filepath.Join(extractDir, ".meta.json"), metaBytes, 0o644)
+	}
 
 	backupDir := activeDir + ".old"
 	_ = os.RemoveAll(backupDir)
