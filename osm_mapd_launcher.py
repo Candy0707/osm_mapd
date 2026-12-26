@@ -212,7 +212,7 @@ def main() -> None:
       "--regions-config", str(MODULE_ROOT / "config" / "regions.json"),
     ]
   )
-  # 在 C3/C3X (SD845 8核) 上優先限定在小核 (0~3)，避免搶控制迴圈的大核 (4~7)
+  # 在 SD845 8核 上優先限定在小核 (0~3)，避免搶控制迴圈的大核 (4~7)
   try:
     total_cpus = os.cpu_count()
     if total_cpus:

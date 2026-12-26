@@ -627,9 +627,23 @@ func (e *Engine) computeRoadPath(backSamples, fwdSamples []pathSample, speedMPS 
 
 	getCtrl := func(idx int) carXY {
 		if idx < 0 {
+			if n >= 3 {
+				return carXY{
+					x: 3*ctrl[0].x - 3*ctrl[1].x + ctrl[2].x,
+					y: 3*ctrl[0].y - 3*ctrl[1].y + ctrl[2].y,
+					s: 2*ctrl[0].s - ctrl[1].s,
+				}
+			}
 			return carXY{x: 2*ctrl[0].x - ctrl[1].x, y: 2*ctrl[0].y - ctrl[1].y, s: 2*ctrl[0].s - ctrl[1].s}
 		}
 		if idx >= n {
+			if n >= 3 {
+				return carXY{
+					x: 3*ctrl[n-1].x - 3*ctrl[n-2].x + ctrl[n-3].x,
+					y: 3*ctrl[n-1].y - 3*ctrl[n-2].y + ctrl[n-3].y,
+					s: 2*ctrl[n-1].s - ctrl[n-2].s,
+				}
+			}
 			return carXY{x: 2*ctrl[n-1].x - ctrl[n-2].x, y: 2*ctrl[n-1].y - ctrl[n-2].y, s: 2*ctrl[n-1].s - ctrl[n-2].s}
 		}
 		return ctrl[idx]

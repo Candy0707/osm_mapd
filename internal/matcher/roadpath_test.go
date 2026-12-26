@@ -10,7 +10,7 @@ import (
 	"github.com/Candy0707/osm_mapd/internal/types"
 )
 
-func offsetLatLon(originLat, originLon, northM, eastM float64) (float64, float64) {
+func rpOffsetLatLon(originLat, originLon, northM, eastM float64) (float64, float64) {
 	const metersPerDeg = 111320.0
 	lat := originLat + northM/metersPerDeg
 	lon := originLon + eastM/(metersPerDeg*math.Cos(originLat*math.Pi/180.0))
@@ -23,13 +23,13 @@ func TestRoadPathMerge5mAndMin3Points(t *testing.T) {
 	// 車後：每 2m 放一點直到 -20m，驗證 5m 合併後仍保留至少 3 點且相鄰間距 >= 5m
 	var back []pathSample
 	for d := -24.0; d <= -2.0; d += 2.0 {
-		lat, lon := offsetLatLon(oLat, oLon, d, 0)
+		lat, lon := rpOffsetLatLon(oLat, oLon, d, 0)
 		back = append(back, pathSample{lat: lat, lon: lon, distM: d, bearing: 0})
 	}
 	// 車前：模擬高速長直路，節點相距 150m（300m 內只有 2 點，應自動往後補滿第 3 點 450m）
 	fwd := []pathSample{{lat: oLat, lon: oLon, distM: 0, bearing: 0}}
 	for _, d := range []float64{150, 300, 450, 600} {
-		lat, lon := offsetLatLon(oLat, oLon, d, 0)
+		lat, lon := rpOffsetLatLon(oLat, oLon, d, 0)
 		fwd = append(fwd, pathSample{lat: lat, lon: lon, distM: d, bearing: 0})
 	}
 
@@ -64,14 +64,14 @@ func TestRoadPathCatmullRomCircleCurvature(t *testing.T) {
 	for _, s := range []float64{-30, -20, -10} {
 		north := R * math.Sin(s/R)
 		east := -R * (1 - math.Cos(s/R)) // 向西彎 = 朝北行駛之左轉
-		lat, lon := offsetLatLon(oLat, oLon, north, east)
+		lat, lon := rpOffsetLatLon(oLat, oLon, north, east)
 		back = append(back, pathSample{lat: lat, lon: lon, distM: s, bearing: 0})
 	}
 	fwd := []pathSample{{lat: oLat, lon: oLon, distM: 0, bearing: 0}}
 	for s := 10.0; s <= 120.0; s += 10.0 {
 		north := R * math.Sin(s/R)
 		east := -R * (1 - math.Cos(s/R))
-		lat, lon := offsetLatLon(oLat, oLon, north, east)
+		lat, lon := rpOffsetLatLon(oLat, oLon, north, east)
 		fwd = append(fwd, pathSample{lat: lat, lon: lon, distM: s, bearing: 0})
 	}
 
@@ -105,18 +105,18 @@ func TestRoadPathNoEarlyCurvatureLeakage(t *testing.T) {
 	// 直路 -30m..100m，於 100m 處開始左轉 R=50m
 	var back []pathSample
 	for _, s := range []float64{-30, -20, -10} {
-		lat, lon := offsetLatLon(oLat, oLon, s, 0)
+		lat, lon := rpOffsetLatLon(oLat, oLon, s, 0)
 		back = append(back, pathSample{lat: lat, lon: lon, distM: s, bearing: 0})
 	}
 	fwd := []pathSample{{lat: oLat, lon: oLon, distM: 0, bearing: 0}}
 	for s := 20.0; s <= 100.0; s += 20.0 {
-		lat, lon := offsetLatLon(oLat, oLon, s, 0)
+		lat, lon := rpOffsetLatLon(oLat, oLon, s, 0)
 		fwd = append(fwd, pathSample{lat: lat, lon: lon, distM: s, bearing: 0})
 	}
 	for ds := 10.0; ds <= 80.0; ds += 10.0 {
 		north := 100.0 + R*math.Sin(ds/R)
 		east := -R * (1 - math.Cos(ds/R))
-		lat, lon := offsetLatLon(oLat, oLon, north, east)
+		lat, lon := rpOffsetLatLon(oLat, oLon, north, east)
 		fwd = append(fwd, pathSample{lat: lat, lon: lon, distM: 100.0 + ds, bearing: 0})
 	}
 
