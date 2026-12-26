@@ -145,6 +145,9 @@ func (u *Updater) SyncKind(ctx context.Context, regionID, kind string, onProgres
 		onProgress(0, 1)
 	}
 	changed, err := u.syncArtifact(ctx, manifestURL, regionID, kind)
+	if err != nil {
+		log.Printf("[updater] 單項檢查 %s (%s) 失敗: %v", kind, regionID, err)
+	}
 	if onProgress != nil {
 		onProgress(1, 1)
 	}
@@ -202,6 +205,9 @@ func (u *Updater) syncArtifact(ctx context.Context, manifestURL, regionID, kind 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if kind == "ground" && resp.StatusCode == http.StatusNotFound && matchRegionID(regionID, "TW") {
+			return u.syncLegacyTWGround(ctx)
+		}
 		return false, fmt.Errorf("manifest HTTP %d", resp.StatusCode)
 	}
 
@@ -218,6 +224,9 @@ func (u *Updater) syncArtifact(ctx context.Context, manifestURL, regionID, kind 
 		}
 	}
 	if target == nil {
+		if kind == "ground" && matchRegionID(regionID, "TW") {
+			return u.syncLegacyTWGround(ctx)
+		}
 		return false, fmt.Errorf("manifest 中找不到區域 %s", regionID)
 	}
 
@@ -234,12 +243,10 @@ func (u *Updater) syncArtifact(ctx context.Context, manifestURL, regionID, kind 
 	shaMarker := filepath.Join(activeDir, ".sha256")
 	if localSHA, err := os.ReadFile(shaMarker); err == nil {
 		if strings.TrimSpace(string(localSHA)) == strings.TrimSpace(target.SHA256) && hasNonHiddenFiles(activeDir) {
-			// 若尚無 .meta.json，順手補寫供 UI 顯示 File Name / Commit / SHA256
+			// 同步更新 .meta.json（讓 commit / updated_at / filename 保持最新）
 			metaPath := filepath.Join(activeDir, ".meta.json")
-			if _, statErr := os.Stat(metaPath); os.IsNotExist(statErr) {
-				if metaBytes, mErr := json.MarshalIndent(target, "", "  "); mErr == nil {
-					_ = os.WriteFile(metaPath, metaBytes, 0o644)
-				}
+			if metaBytes, mErr := json.MarshalIndent(target, "", "  "); mErr == nil {
+				_ = os.WriteFile(metaPath, metaBytes, 0o644)
 			}
 			return false, nil // 已是最新版本
 		}
@@ -368,4 +375,58 @@ func extractTarGz(tarGzPath, destDir string) error {
 		_ = outFile.Close()
 	}
 	return nil
+}
+
+// syncLegacyTWGround 相容尚未發佈 ground-manifest.json 的 maps-latest：直接下載 tw_roads_ground.bin.gz 至 ground/。
+func (u *Updater) syncLegacyTWGround(ctx context.Context) (bool, error) {
+	url := fmt.Sprintf("https://github.com/%s/releases/download/maps-latest/tw_roads_ground.bin.gz", u.GithubRepo)
+	stagingRoot := filepath.Join(u.DataRootDir, "staging")
+	if err := os.MkdirAll(stagingRoot, 0o755); err != nil {
+		return false, err
+	}
+	tmpPath := filepath.Join(stagingRoot, "tw_roads_ground.bin.gz.tmp")
+	if err := u.downloadAndVerify(ctx, url, tmpPath, ""); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, err
+	}
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return false, err
+	}
+	h := sha256.New()
+	sizeBytes, copyErr := io.Copy(h, f)
+	_ = f.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmpPath)
+		return false, copyErr
+	}
+	sha := hex.EncodeToString(h.Sum(nil))
+
+	activeDir := filepath.Join(u.DataRootDir, "ground")
+	if err := os.MkdirAll(activeDir, 0o755); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, err
+	}
+	dstPath := filepath.Join(activeDir, "tw_roads_ground.bin.gz")
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, err
+	}
+	_ = os.WriteFile(filepath.Join(activeDir, ".sha256"), []byte(sha), 0o644)
+	meta := ArtifactEntry{
+		RegionID:    "TW",
+		Name:        "Taiwan",
+		Filename:    "tw_roads_ground.bin.gz",
+		DownloadURL: url,
+		SHA256:      sha,
+		SizeBytes:   sizeBytes,
+		Version:     time.Now().UTC().Format("20060102"),
+		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+	}
+	if metaBytes, mErr := json.MarshalIndent(meta, "", "  "); mErr == nil {
+		_ = os.WriteFile(filepath.Join(activeDir, ".meta.json"), metaBytes, 0o644)
+	}
+	log.Printf("[updater] ground (TW) 已透過 maps-latest/tw_roads_ground.bin.gz 更新完成！")
+	return true, nil
 }
