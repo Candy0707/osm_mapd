@@ -35,6 +35,10 @@ MODULE_ROOT = Path(__file__).resolve().parent
 DATA_DIR = Path(Paths.mapd_root()) / "offline"
 BIN_DIR = DATA_DIR / "bin"
 
+_bin_init_done = False
+_last_bin_retry = 0.0
+_prev_update_check = False
+
 
 def resolve_binary_path() -> Path:
   """依目前 CPU 架構尋找對應的 Go 靜態執行檔。"""
@@ -66,10 +70,13 @@ def fetch_remote_sha256(github_repo: str, filename: str, timeout_sec: float = 5.
   return ""
 
 
-def ensure_binary(github_repo: str) -> Path:
+def ensure_binary(github_repo: str, allow_download: bool = True) -> Path:
   """檢查本機執行檔與 GitHub Releases (bin-latest) SHA256 是否一致，不同時自動下載更新；離線時沿用本機版本。"""
+  global _bin_init_done
   bin_path = resolve_binary_path()
   has_local = bin_path.exists() and os.access(bin_path, os.X_OK)
+  if has_local and not allow_download:
+    return bin_path
 
   remote_sha = ""
   try:
@@ -80,7 +87,10 @@ def ensure_binary(github_repo: str) -> Path:
       return bin_path
 
   if has_local:
-    if not remote_sha or file_sha256(bin_path) == remote_sha:
+    if not remote_sha:
+      return bin_path
+    if file_sha256(bin_path) == remote_sha:
+      _bin_init_done = True
       return bin_path
 
   BIN_DIR.mkdir(parents=True, exist_ok=True)
@@ -94,6 +104,7 @@ def ensure_binary(github_repo: str) -> Path:
       raise RuntimeError(f"下載檔案 SHA256 驗證失敗 ({bin_path.name})")
     os.chmod(tmp_path, 0o755)
     tmp_path.replace(bin_path)
+    _bin_init_done = True
   except Exception as exc:
     tmp_path.unlink(missing_ok=True)
     if has_local:
@@ -103,6 +114,26 @@ def ensure_binary(github_repo: str) -> Path:
       f"請先執行 make build-arm64 或確認 GitHub Release 已發佈。"
     ) from exc
   return bin_path
+
+
+def check_binary_update(params: Params, github_repo: str) -> bool:
+  """未初始化完成時每 60 秒 retry 比對/下載，或由 OsmDbUpdatesCheck 觸發；有替換新 binary 回傳 True。"""
+  global _bin_init_done, _last_bin_retry, _prev_update_check
+  cur = params.get_bool("OsmDbUpdatesCheck")
+  manual = cur and not _prev_update_check
+  _prev_update_check = cur
+
+  now = time.monotonic()
+  if manual:
+    _bin_init_done = False
+  elif _bin_init_done or now - _last_bin_retry < 60.0:
+    return False
+
+  _last_bin_retry = now
+  bin_path = resolve_binary_path()
+  old_sha = file_sha256(bin_path) if bin_path.exists() else ""
+  ensure_binary(github_repo)
+  return bin_path.exists() and file_sha256(bin_path) != old_sha
 
 
 def connect_socket(path: str, timeout_sec: float = 15.0) -> socket.socket:
@@ -203,7 +234,7 @@ def main() -> None:
   github_repo = params.get("OsmMapdGithubRepo", return_default=True)
   gps_service = params.get("OsmMapdGpsService", return_default=True)
 
-  bin_path = ensure_binary(github_repo)
+  bin_path = ensure_binary(github_repo, allow_download=False)
   proc = subprocess.Popen(
     [
       str(bin_path),
@@ -236,9 +267,13 @@ def main() -> None:
 
   last_payload: dict[str, Any] = {}
   is_valid = False
+  need_restart = False
 
   try:
     while proc.poll() is None:
+      if check_binary_update(params, github_repo):
+        need_restart = True
+        break
       sm.update()
       if sm.updated[gps_service]:
         gps = sm[gps_service]
@@ -290,6 +325,9 @@ def main() -> None:
       except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=2)
+
+  if need_restart:
+    main()
 
 
 if __name__ == "__main__":
